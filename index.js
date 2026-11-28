@@ -1,7 +1,8 @@
 // As you command — คลังคำสั่ง OOC แบบติ๊กเปิด/ปิด สำหรับ SillyTavern
 // คำสั่งที่เปิดไว้จะถูก inject ใหม่ทุกเทิร์นที่ความลึกคงที่ จึงไม่ถูกดันหายไปกับประวัติแชท
 // เก็บได้ 2 ขอบเขต: ทุกแชท (extension settings) และเฉพาะแชทนี้ (chat metadata)
-// สมุดจด: ข้อความอิสระหนึ่งช่องต่อแชท (chat metadata) ส่งแยกจากคำสั่ง ห่อเป็นข้อเท็จจริงให้จำ ไม่ใช่คำสั่ง
+// สมุดจด: ข้อความอิสระหลายเล่มต่อแชท (chat metadata) แต่ละเล่มเปิด/ปิดการส่งเองได้ และเปิดเป็นหน้าต่างลอยแยกกันได้
+// ส่งแยกจากคำสั่ง ห่อเป็นข้อเท็จจริงให้จำ ไม่ใช่คำสั่ง
 //
 // หน้าตา: แอปเต็มจอบนมือถือ มีแถบเมนูล่าง (ทุกแชท / แชทนี้ / คลัง / ตั้งค่า) และเป็นหน้าต่างกลางจอบนจอกว้าง
 // สีตามธีม ST หรือเลือกสว่าง/มืดเองได้ในหน้า ตั้งค่า
@@ -9,12 +10,12 @@
 import { STARTERS, CATEGORIES } from './starters.js';
 import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
-import { initNoteWin, renderNoteWin, openNoteWin, toggleNoteWin, isNoteWinOpen } from './notewin.js';
+import { initNoteWin, renderNoteWin, openNoteWin, closeNoteWin, toggleNoteWin, isNoteWinOpen, forgetNoteWin, setNoteWinText } from './notewin.js';
 import { initLauncher, refreshLooks, renderLauncher, updateLauncherBadge, resetLauncherPos, resetLook, lookEditorHtml, mountLookEditor, LAUNCH_POS_DEFAULT } from './launcher.js';
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.6.0'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.7.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
 const FILES = ['index.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
@@ -37,8 +38,8 @@ const DEFAULTS = {
     template: DEFAULT_TEMPLATE,
     noteDepth: 4,
     noteTemplate: DEFAULT_NOTE_TEMPLATE,
-    noteWinOpen: false, // หน้าต่างสมุดจดแบบลอย (จำแยกแต่ละเครื่อง)
-    noteWin: {},        // ตำแหน่ง/ขนาดเป็นสัดส่วนของจอ + ย่ออยู่ไหม
+    // หน้าต่างสมุดจดแบบลอย (จำแยกแต่ละเครื่อง): noteWins = { [id เล่ม]: { open, x, y, w, h, min } }
+    // noteWinOpen / noteWin คือของรุ่นที่มีหน้าต่างเดียว notewin.js ย้ายเป็น noteWins.main ให้ครั้งแรก
     skipQuiet: true,
     onceNotice: true,
     scheme: 'theme', // theme | light | dark
@@ -137,22 +138,50 @@ function currentWho() {
     return { key: 'c:' + (ch?.avatar || c.name2 || ''), name: ch?.name || c.name2 || '' };
 }
 
-/** สมุดจดของแชทนี้ { text, on, lock } · lock = null หรือ { sameBot, name, chat } เมื่อเป็นของแชทอื่น */
-function noteOf() {
-    const st = chatStore(false);
-    const text = String(st?.note ?? '');
-    const owner = st?.noteOwner;
-    let lock = null;
-    if (text.trim() && owner?.chat && owner.chat !== curChatId()) {
-        lock = { sameBot: owner.who === currentWho().key, name: String(owner.name || ''), chat: String(owner.chat) };
+// สมุดจดหลายเล่มต่อแชท: chatStore().books = [{ id, title, text, on }] · เล่มแรกมี id "main"
+// แชทเก่าที่มีสมุดช่องเดียว (note / noteOn) ถูกย้ายเป็นเล่ม "main" ตอนอ่าน ไม่มีอะไรหาย
+const MAIN_BOOK = 'main';
+const MAX_BOOKS = 20;
+
+/** สมุดทุกเล่มของแชทนี้ (อย่างน้อย 1 เล่ม: แชทที่ยังไม่เคยจดได้เล่มว่างที่ยังไม่ถูกบันทึก) */
+function booksOf(create = false) {
+    const st = chatStore(create);
+    if (!st) return [{ id: MAIN_BOOK, title: '', text: '', on: true }];
+    if (!Array.isArray(st.books)) {
+        st.books = [{ id: MAIN_BOOK, title: '', text: String(st.note ?? ''), on: st.noteOn !== false }];
+        delete st.note;
+        delete st.noteOn;
     }
-    return { text, on: st?.noteOn !== false, lock };
+    if (!st.books.length) st.books.push({ id: MAIN_BOOK, title: '', text: '', on: true });
+    return st.books;
 }
 
-function noteActive() {
-    const n = noteOf();
-    return n.on && !n.lock && !!n.text.trim();
+const bookOf = (id) => booksOf().find(b => b.id === id) ?? null;
+
+/** ชื่อที่แสดง: ตั้งเองหรือ "สมุดจด" / "สมุดจด 2" ตามลำดับ */
+function bookTitle(b) {
+    const t = String(b?.title ?? '').trim();
+    if (t) return t;
+    const i = booksOf().indexOf(b);
+    return i > 0 ? `สมุดจด ${i + 1}` : 'สมุดจด';
 }
+
+/** สมุดของแชทนี้ถูกล็อกไหม · null หรือ { sameBot, name, chat } เมื่อเป็นของแชทอื่น */
+function noteLock() {
+    const st = chatStore(false);
+    const owner = st?.noteOwner;
+    if (!owner?.chat || owner.chat === curChatId()) return null;
+    if (!booksOf().some(b => String(b.text).trim())) return null;
+    return { sameBot: owner.who === currentWho().key, name: String(owner.name || ''), chat: String(owner.chat) };
+}
+
+/** เล่มนี้ถูกส่งให้โมเดลไหม (ไม่นับสวิตช์รวมของ extension) */
+function bookLive(b) { return !!b && b.on && !!String(b.text).trim() && !noteLock(); }
+
+/** เล่มที่ถูกส่งอยู่ */
+function liveBooks() { return booksOf().filter(bookLive); }
+
+function noteActive() { return liveBooks().length > 0; }
 
 function claimNote(st) {
     const w = currentWho();
@@ -173,8 +202,12 @@ function buildPrompt() {
 
 function buildNotePrompt() {
     const s = settings();
-    if (!s.enabled || !noteActive()) return '';
-    const body = noteOf().text.trim();
+    if (!s.enabled) return '';
+    const live = liveBooks();
+    if (!live.length) return '';
+    // หลายเล่ม: ใส่ชื่อเล่มนำหน้า โมเดลจะได้รู้ว่าข้อไหนอยู่เรื่องอะไร
+    const body = live.length === 1 ? live[0].text.trim()
+        : live.map(b => `${bookTitle(b)}:\n${b.text.trim()}`).join('\n\n');
     const tpl = (s.noteTemplate || DEFAULT_NOTE_TEMPLATE);
     return tpl.includes('{{note}}') ? tpl.replace('{{note}}', body) : `${tpl}\n${body}`;
 }
@@ -604,26 +637,64 @@ function buildOverlay() {
         }
     });
 
-    // ── notes ──
+    // ── notes (หลายเล่ม) ──
+    const bookId = (el) => String($(el).closest('[data-book]').data('book') ?? '');
     $root.on('input', '[data-ref="note"]', function () {
-        setNote(String(this.value), this.dataset.chat, 'panel');
+        setNote(bookId(this), String(this.value), this.dataset.chat, 'panel');
     });
-    $root.on('change', '[data-act="note-on"]', function () { setNoteOn(this.checked); });
+    $root.on('input', '[data-ref="book-title"]', function () {
+        renameBook(bookId(this), String(this.value), this.dataset.chat);
+    });
+    $root.on('change', '[data-act="note-on"]', function () { setNoteOn(bookId(this), this.checked); });
     $root.on('click', '[data-act="note-adopt"]', adoptNote);
     $root.on('click', '[data-act="note-fresh"]', freshNote);
-    $root.on('click', '[data-act="note-win"]', () => {
-        if (isNoteWinOpen()) { toggleNoteWin(); render(); return; }
+    $root.on('click', '[data-act="note-win"]', function () {
+        const id = bookId(this);
+        if (isNoteWinOpen(id)) { closeNoteWin(id); render(); return; }
         closeOverlay(); // หน้าต่างลอยอยู่ใต้แผง: ปิดแผงให้เห็นแชทกับหน้าต่าง
-        openNoteWin();
+        openNoteWin(id);
     });
-    $root.on('click', '[data-act="note-copy"]', async () => {
-        try { await navigator.clipboard.writeText(noteOf().text); toastr.success('คัดลอกแล้ว', '', { timeOut: 1200 }); }
-        catch { $root.find('[data-ref="note"]').trigger('focus').trigger('select'); toastr.info('เลือกข้อความไว้แล้ว กดคัดลอกเองได้เลย'); }
+    $root.on('click', '[data-act="note-add"]', () => {
+        const id = addBook();
+        if (!id) return;
+        render();
+        requestAnimationFrame(() => $root.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus'));
     });
-    $root.on('click', '[data-act="note-clear"]', async () => {
-        if (!noteOf().text.trim() || noteOf().lock) return;
-        if (!(await confirmBox({ title: 'ล้างสมุดจดของแชทนี้?', text: 'ข้อความทั้งหมดในสมุดจดจะหายไป', ok: 'ล้าง', danger: true }))) return;
-        setNote('');
+    $root.on('click', '[data-act="note-more"]', async function () {
+        const id = bookId(this);
+        const b = bookOf(id);
+        if (!b) return;
+        const many = booksOf().length > 1;
+        const locked = !!noteLock();
+        const choice = await actionSheet({
+            title: bookTitle(b), sub: 'สมุดจด',
+            items: [
+                { value: 'copy', label: 'คัดลอกข้อความ', icon: 'fa-copy' },
+                ...(locked ? [] : [{ value: 'dup', label: 'ทำสำเนาเป็นเล่มใหม่', icon: 'fa-clone' }]),
+                ...(many && !locked ? [{ value: 'up', label: 'เลื่อนขึ้น', icon: 'fa-arrow-up' }, { value: 'down', label: 'เลื่อนลง', icon: 'fa-arrow-down' }] : []),
+                '-',
+                ...(locked ? [] : [{ value: 'clear', label: 'ล้างข้อความ', icon: 'fa-eraser', danger: true }]),
+                ...(many && !locked ? [{ value: 'delete', label: 'ลบเล่มนี้', icon: 'fa-trash-can', danger: true }] : []),
+            ],
+        });
+        if (choice === 'copy') {
+            try { await navigator.clipboard.writeText(b.text); toastr.success('คัดลอกแล้ว', '', { timeOut: 1200 }); }
+            catch { $root.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus').trigger('select'); toastr.info('เลือกข้อความไว้แล้ว กดคัดลอกเองได้เลย'); }
+        } else if (choice === 'dup') {
+            const nid = addBook({ title: `${bookTitle(b)} (สำเนา)`, text: b.text, on: false });
+            if (nid) toastr.success('ทำสำเนาแล้ว เล่มใหม่ยังปิดการส่งไว้', '', { timeOut: 1800 });
+            render();
+        } else if (choice === 'up' || choice === 'down') {
+            moveBook(id, choice === 'up' ? -1 : 1);
+        } else if (choice === 'clear') {
+            if (!b.text.trim()) return;
+            if (!(await confirmBox({ title: `ล้าง “${bookTitle(b)}”?`, text: 'ข้อความทั้งหมดในเล่มนี้จะหายไป', ok: 'ล้าง', danger: true }))) return;
+            setNote(id, '');
+            render();
+        } else if (choice === 'delete') {
+            if (b.text.trim() && !(await confirmBox({ title: `ลบ “${bookTitle(b)}”?`, text: 'เล่มนี้และข้อความข้างในจะหายไป เล่มอื่นไม่เป็นอะไร', ok: 'ลบ', danger: true }))) return;
+            deleteBook(id);
+        }
     });
 
     bindSettingsView();
@@ -797,8 +868,10 @@ function render(animate = false) {
     renderStatus();
     renderChips();
     // กำลังพิมพ์สมุดจดของแชทเดิมอยู่: ไม่วาดทับ เคอร์เซอร์จะได้ไม่หลุด
-    const ta = $root.find('[data-ref="note"]')[0];
-    const typing = ui.tab === 'notes' && ta && document.activeElement === ta && ta.dataset.chat === String(ctx().getCurrentChatId() ?? '');
+    const ae = document.activeElement;
+    const typing = ui.tab === 'notes' && ae instanceof HTMLElement && $root[0].contains(ae)
+        && ['note', 'book-title'].includes(ae.dataset.ref ?? '') && ae.dataset.chat === curChatId()
+        && !!bookOf(String($(ae).closest('[data-book]').data('book') ?? ''));
     if (typing) updateNoteMeta();
     else renderBody(animate);
     updateWandBadge();
@@ -811,12 +884,13 @@ function renderStatus() {
     const badge = (n) => n ? String(n) : '';
     $root.find('[data-ref="cnt-global"]').text(badge(gOn));
     $root.find('[data-ref="cnt-chat"]').text(badge(cOn));
-    $root.find('[data-ref="cnt-notes"]').text(noteActive() ? '✓' : '');
+    const nLive = s.enabled ? liveBooks().length : 0;
+    $root.find('[data-ref="cnt-notes"]').text(nLive > 1 ? String(nLive) : nLive ? '✓' : '');
     $root.find('[data-ref="cnt-settings"]').text(isStale() ? '!' : '').toggleClass('ayc-warnbadge', isStale());
     const note = noteActive();
     const txt = !s.enabled ? 'ปิดอยู่ · ไม่มีอะไรถูกส่งให้โมเดล'
-        : (gOn + cOn) ? `กำลังสั่ง ${gOn + cOn} ข้อ · ${whereText(s)}${note ? ' · ส่งสมุดจด' : ''}`
-            : note ? 'ส่งสมุดจดอยู่ · ยังไม่ได้เปิดคำสั่งไหน' : 'ยังไม่ได้เปิดคำสั่งไหน';
+        : (gOn + cOn) ? `กำลังสั่ง ${gOn + cOn} ข้อ · ${whereText(s)}${note ? ` · ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}` : ''}`
+            : note ? `ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}อยู่ · ยังไม่ได้เปิดคำสั่งไหน` : 'ยังไม่ได้เปิดคำสั่งไหน';
     $root.find('[data-ref="status"]').html(`<span class="ayc-dot ${s.enabled && (gOn + cOn || note) ? 'ayc-dot-on' : ''}"></span><span>${esc(txt)}</span>`);
 }
 
@@ -866,70 +940,132 @@ function viewList(scope) {
 
 function viewNotes() {
     if (!hasChat()) return emptyState('fa-comment-slash', 'ยังไม่ได้เปิดแชท', 'สมุดจดผูกกับแชท เปิดแชทก่อนแล้วค่อยจด');
-    const n = noteOf();
+    const books = booksOf();
+    const lockInfo = noteLock();
     const who = currentWho();
-    const winOpen = isNoteWinOpen();
-    const lock = n.lock ? `
+    const many = books.length > 1;
+    const live = liveBooks().length;
+    const lock = lockInfo ? `
   <div class="ayc-nw-lock ayc-mt" role="alert">
     <div>${icon('fa-lock')} <b>สมุดจดนี้เป็นของแชทอื่น ยังไม่ถูกส่ง</b></div>
-    <small>${n.lock.sameBot
-        ? `ติดมากับแชทที่แตกกิ่ง คัดลอก หรือเปลี่ยนชื่อมาจาก “${esc(n.lock.chat)}”`
-        : `เป็นของบอท “${esc(n.lock.name || '?')}” (แชท “${esc(n.lock.chat)}”) ไม่ใช่บอทนี้`}</small>
+    <small>${lockInfo.sameBot
+        ? `ติดมากับแชทที่แตกกิ่ง คัดลอก หรือเปลี่ยนชื่อมาจาก “${esc(lockInfo.chat)}”`
+        : `เป็นของบอท “${esc(lockInfo.name || '?')}” (แชท “${esc(lockInfo.chat)}”) ไม่ใช่บอทนี้`}</small>
     <div class="ayc-nw-lockbtns">
-      <button class="ayc-btn" data-act="note-adopt">${icon('fa-lock-open')} ใช้กับแชทนี้</button>
+      <button class="ayc-btn" data-act="note-adopt">${icon('fa-lock-open')} ใช้กับแชทนี้ (ทุกเล่ม)</button>
       <button class="ayc-btn" data-act="note-fresh">${icon('fa-file')} เริ่มสมุดใหม่</button>
     </div>
   </div>` : '';
-    return `
-<h3 class="ayc-h">${icon('fa-feather-pointed')} สมุดจดของแชทนี้ <small>${esc(who.name || '')} · ส่งให้โมเดลทุกเทิร์น · บันทึกเองขณะพิมพ์</small></h3>
-<div class="ayc-card-plain ayc-notebox">
-  <div class="ayc-setrow">
-    <div class="ayc-grow"><b>ส่งให้โมเดล</b><small>ปิดไว้ = ยังเก็บข้อความไว้ แต่ไม่ส่ง</small></div>
-    ${switchHtml(n.on, `data-act="note-on" ${n.lock ? 'disabled' : ''}`, 'ส่งสมุดจดให้โมเดล')}
+    const chat = esc(curChatId());
+    const card = (b) => {
+        const winOpen = isNoteWinOpen(b.id);
+        return `
+<div class="ayc-card-plain ayc-notebox ${bookLive(b) ? 'ayc-on' : ''}" data-book="${esc(b.id)}">
+  <div class="ayc-bookhead">
+    <input class="ayc-input ayc-booktitle" data-ref="book-title" data-chat="${chat}" value="${esc(String(b.title ?? ''))}" placeholder="${esc(bookTitle(b))}" maxlength="40" aria-label="ชื่อสมุด" ${lockInfo ? 'readonly' : ''}>
+    ${switchHtml(b.on, `data-act="note-on" ${lockInfo ? 'disabled' : ''}`, `ส่ง “${bookTitle(b)}” ให้โมเดล`)}
+    <button class="ayc-icon ${winOpen ? 'ayc-on' : ''}" data-act="note-win" title="${winOpen ? 'ปิดหน้าต่างลอยของเล่มนี้' : 'เปิดเล่มนี้เป็นหน้าต่างลอย (จดไปพร้อมอ่านแชท)'}" aria-label="${winOpen ? 'ปิดหน้าต่างลอย' : 'เปิดเป็นหน้าต่างลอย'}" aria-pressed="${winOpen}">${icon(winOpen ? 'fa-window-restore' : 'fa-clone')}</button>
+    <button class="ayc-icon" data-act="note-more" title="ตัวเลือก" aria-label="ตัวเลือก">${icon('fa-ellipsis-vertical')}</button>
   </div>
-  <button class="ayc-btn ${winOpen ? '' : 'ayc-primary'} ayc-mt" data-act="note-win">${icon(winOpen ? 'fa-window-restore' : 'fa-clone')} ${winOpen ? 'ปิดหน้าต่างลอย' : 'เปิดเป็นหน้าต่างลอย (จดไปพร้อมอ่านแชท)'}</button>
-  ${lock}
-  <textarea class="ayc-input ayc-note" data-ref="note" data-chat="${esc(curChatId())}" rows="12" spellcheck="false" ${n.lock ? 'readonly' : ''}
-    placeholder="จดอะไรก็ได้ที่อยากให้บอทจำตลอด เช่น&#10;- {{user}} แพ้ถั่ว&#10;- ซ่อนกุญแจไว้ใต้กระถางหน้าบ้าน&#10;- สัญญาว่าจะกลับมาก่อนพระจันทร์เต็มดวง">${esc(n.text)}</textarea>
+  <textarea class="ayc-input ayc-note ${many ? 'ayc-note-sm' : ''}" data-ref="note" data-chat="${chat}" rows="${many ? 5 : 12}" spellcheck="false" ${lockInfo ? 'readonly' : ''}
+    placeholder="จดอะไรก็ได้ที่อยากให้บอทจำตลอด เช่น&#10;- {{user}} แพ้ถั่ว&#10;- ซ่อนกุญแจไว้ใต้กระถางหน้าบ้าน&#10;- สัญญาว่าจะกลับมาก่อนพระจันทร์เต็มดวง">${esc(b.text)}</textarea>
   <div class="ayc-notemeta" data-ref="note-meta"></div>
-  <div class="ayc-row ayc-mt">
-    <button class="ayc-btn" data-act="note-copy">${icon('fa-copy')} คัดลอก</button>
-    <button class="ayc-btn ayc-btn-danger" data-act="note-clear">${icon('fa-eraser')} ล้าง</button>
-  </div>
-</div>
-<div class="ayc-hint">ต่างจากคำสั่ง: สมุดจดถูกส่งเป็น “ข้อเท็จจริงที่ต้องจำ” ไม่ใช่คำสั่งให้ทำตาม ส่งแยกที่ความลึก ${Number(settings().noteDepth)} (ปรับได้ในตั้งค่า) · ล็อกกับแชทนี้: ถ้าแชทถูกแตกกิ่งหรือคัดลอก สมุดที่ติดไปจะไม่ถูกส่งจนกว่าจะกด “ใช้กับแชทนี้” · ใช้ {{char}} {{user}} ได้ · เพิ่มบรรทัดจาก Quick Reply ด้วย <code>/ayc-note ข้อความ</code></div>`;
+</div>`;
+    };
+    return `
+<h3 class="ayc-h">${icon('fa-feather-pointed')} สมุดจดของแชทนี้ <small>${esc(who.name || '')} · ${many ? `ส่งอยู่ ${live} จาก ${books.length} เล่ม` : 'ส่งให้โมเดลทุกเทิร์น'} · บันทึกเองขณะพิมพ์</small></h3>
+${lock}
+<div class="ayc-books">${books.map(card).join('')}</div>
+${lockInfo || books.length >= MAX_BOOKS ? '' : `<button class="ayc-btn ayc-mt ayc-wide" data-act="note-add">${icon('fa-plus')} เพิ่มสมุดเล่มใหม่</button>`}
+<div class="ayc-hint">แยกเรื่องเป็นหลายเล่มได้ เช่น ข้อเท็จจริงถาวร / สิ่งที่ใช้ชั่วคราว / ไอเดียที่ยังไม่อยากให้บอทรู้ แต่ละเล่มมีสวิตช์ส่งของตัวเอง ปิดไว้ = เก็บข้อความไว้แต่ไม่ส่ง ไม่ต้องคัดลอกไปเก็บที่อื่น · ปุ่ม ${icon('fa-clone')} เปิดเล่มนั้นเป็นหน้าต่างลอย เปิดหลายเล่มพร้อมกันได้ · ต่างจากคำสั่ง: สมุดจดถูกส่งเป็น “ข้อเท็จจริงที่ต้องจำ” ไม่ใช่คำสั่งให้ทำตาม ส่งแยกที่ความลึก ${Number(settings().noteDepth)} (ปรับได้ในตั้งค่า) · ล็อกกับแชทนี้: ถ้าแชทถูกแตกกิ่งหรือคัดลอก สมุดที่ติดไปจะไม่ถูกส่งจนกว่าจะกด “ใช้กับแชทนี้” · ใช้ {{char}} {{user}} ได้ · เพิ่มบรรทัดจาก Quick Reply ด้วย <code>/ayc-note ข้อความ</code> หรือ <code>/ayc-note name=ชื่อเล่ม ข้อความ</code></div>`;
 }
 
 let noteMetaTimer = 0;
-function updateNoteMeta() {
+/** ข้อความใต้ช่องจดของทุกเล่มในแผง (นับโทเคนเฉพาะเล่มที่เพิ่งพิมพ์) */
+function updateNoteMeta(typedId = null) {
     if (!$root) return;
-    const n = noteOf();
-    const meta = noteMetaText();
-    $root.find('[data-ref="note-meta"]').text(meta);
+    $root.find('[data-book]').each(function () {
+        const id = String($(this).data('book'));
+        $(this).find('[data-ref="note-meta"]').text(noteMetaText(id));
+        $(this).toggleClass('ayc-on', bookLive(bookOf(id)));
+    });
     clearTimeout(noteMetaTimer);
-    if (!n.text.trim() || typeof ctx().getTokenCountAsync !== 'function') return;
+    const b = typedId ? bookOf(typedId) : null;
+    if (!b || !b.text.trim() || typeof ctx().getTokenCountAsync !== 'function') return;
     noteMetaTimer = setTimeout(async () => {
         try {
-            const t = await ctx().getTokenCountAsync(ctx().substituteParams(n.text.trim()));
-            $root.find('[data-ref="note-meta"]').text(meta.replace(' ตัวอักษร', ` ตัวอักษร ≈ ${t} tokens`));
+            const t = await ctx().getTokenCountAsync(ctx().substituteParams(b.text.trim()));
+            const meta = noteMetaText(typedId);
+            $root.find(`[data-book="${typedId}"] [data-ref="note-meta"]`).text(meta.replace(' ตัวอักษร', ` ตัวอักษร ≈ ${t} tokens`));
         } catch { /* ignore */ }
     }, 600);
 }
 
-function setNote(text, chatId = null, from = null) {
+/** แก้ข้อความของเล่ม id · คืน false ถ้าแชทเปลี่ยนไปแล้ว ล็อกอยู่ หรือไม่มีเล่มนี้ */
+function setNote(id, text, chatId = null, from = null) {
     if (chatId != null && chatId !== curChatId()) return false; // แชทเปลี่ยนไปแล้ว
-    if (noteOf().lock) return false; // เป็นของแชทอื่น ต้องเลือกก่อน
+    if (noteLock()) return false; // เป็นของแชทอื่น ต้องเลือกก่อน
     const st = chatStore(true);
     if (!st) return false;
-    st.note = text;
+    const b = booksOf(true).find(x => x.id === id);
+    if (!b) return false;
+    b.text = text;
     claimNote(st);
     save('chat');
     applyInjection();
-    noteChanged(from);
+    noteChanged(from, id);
     return true;
 }
 
-/** ใช้สมุดจดที่ติดมากับแชทนี้ต่อ (ย้ายเจ้าของมาเป็นแชทนี้) */
+function renameBook(id, title, chatId = null) {
+    if (chatId != null && chatId !== curChatId()) return;
+    if (noteLock()) return;
+    const b = booksOf(true).find(x => x.id === id);
+    if (!b) return;
+    b.title = title.slice(0, 40);
+    save('chat');
+    applyInjection();
+    renderNoteWin();
+}
+
+/** เพิ่มเล่มใหม่ท้ายลิสต์ · คืน id หรือ null */
+function addBook({ title = '', text = '', on = true } = {}) {
+    if (!hasChat()) { toastr.warning('ยังไม่ได้เปิดแชท'); return null; }
+    if (noteLock()) { toastr.warning('สมุดของแชทนี้ติดมาจากแชทอื่น เลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); return null; }
+    const books = booksOf(true);
+    if (books.length >= MAX_BOOKS) { toastr.warning(`มีได้สูงสุด ${MAX_BOOKS} เล่มต่อแชท`); return null; }
+    const b = { id: uid(), title, text, on };
+    books.push(b);
+    claimNote(chatStore(true));
+    save('chat');
+    applyInjection();
+    noteChanged();
+    return b.id;
+}
+
+function deleteBook(id) {
+    const books = booksOf(true);
+    const i = books.findIndex(b => b.id === id);
+    if (i < 0 || books.length <= 1) return;
+    books.splice(i, 1);
+    save('chat');
+    applyInjection();
+    forgetNoteWin(id);
+    noteChanged();
+}
+
+function moveBook(id, dir) {
+    const books = booksOf(true);
+    const i = books.findIndex(b => b.id === id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= books.length) return;
+    [books[i], books[j]] = [books[j], books[i]];
+    save('chat');
+    applyInjection();
+    noteChanged();
+}
+
+/** ใช้สมุดจดที่ติดมากับแชทนี้ต่อ (ย้ายเจ้าของมาเป็นแชทนี้ ทุกเล่ม) */
 function adoptNote() {
     const st = chatStore(false);
     if (!st) return;
@@ -937,47 +1073,51 @@ function adoptNote() {
     save('chat');
     applyInjection();
     noteChanged();
-    toastr.success('สมุดจดนี้เป็นของแชทนี้แล้ว จะถูกส่งตั้งแต่เทิร์นถัดไป', '', { timeOut: 2000 });
+    toastr.success('สมุดจดเป็นของแชทนี้แล้ว จะถูกส่งตั้งแต่เทิร์นถัดไป', '', { timeOut: 2000 });
 }
 
-/** ทิ้งสมุดจดที่ติดมา แล้วเริ่มสมุดว่างของแชทนี้ */
+/** ทิ้งสมุดจดที่ติดมา (ทุกเล่ม) แล้วเริ่มสมุดว่างของแชทนี้ */
 async function freshNote() {
+    const msg = 'ข้อความทุกเล่มที่ติดมาจากแชทอื่นจะถูกลบออกจากแชทนี้ (แชทต้นทางไม่เป็นอะไร)';
     const ok = await (($root && !$root.hasClass('ayc-hidden'))
-        ? confirmBox({ title: 'เริ่มสมุดใหม่?', text: 'ข้อความที่ติดมาจากแชทอื่นจะถูกลบออกจากแชทนี้ (แชทต้นทางไม่เป็นอะไร)', ok: 'เริ่มใหม่', danger: true })
-        : Promise.resolve(window.confirm('เริ่มสมุดใหม่? ข้อความที่ติดมาจากแชทอื่นจะถูกลบออกจากแชทนี้ (แชทต้นทางไม่เป็นอะไร)')));
+        ? confirmBox({ title: 'เริ่มสมุดใหม่?', text: msg, ok: 'เริ่มใหม่', danger: true })
+        : Promise.resolve(window.confirm(`เริ่มสมุดใหม่? ${msg}`)));
     if (!ok) return;
     const st = chatStore(false);
     if (!st) return;
-    st.note = '';
+    st.books = [{ id: MAIN_BOOK, title: '', text: '', on: true }];
     claimNote(st);
     save('chat');
     applyInjection();
     noteChanged();
 }
 
-function setNoteOn(on) {
+function setNoteOn(id, on) {
+    if (noteLock()) return;
     const st = chatStore(true);
     if (!st) return;
-    st.noteOn = !!on;
+    const b = booksOf(true).find(x => x.id === id);
+    if (!b) return;
+    b.on = !!on;
     save('chat');
     applyInjection();
     noteChanged();
 }
 
 /** ข้อความสั้นใต้สมุดจด: ยาวเท่าไร ถูกส่งไหม */
-function noteMetaText() {
-    const n = noteOf();
-    const len = n.text.trim().length;
-    const where = n.lock ? 'ล็อกอยู่ ไม่ถูกส่ง' : !settings().enabled ? 'ส่วนขยายปิดอยู่ ไม่ถูกส่ง'
-        : !n.on ? 'ปิดการส่งไว้' : len ? `ส่งทุกเทิร์น · ความลึก ${Number(settings().noteDepth)}` : 'ว่าง ไม่มีอะไรถูกส่ง';
+function noteMetaText(id) {
+    const b = bookOf(id);
+    const len = String(b?.text ?? '').trim().length;
+    const where = noteLock() ? 'ล็อกอยู่ ไม่ถูกส่ง' : !settings().enabled ? 'ส่วนขยายปิดอยู่ ไม่ถูกส่ง'
+        : !b?.on ? 'ปิดการส่งไว้ (ข้อความยังอยู่)' : len ? `ส่งทุกเทิร์น · ความลึก ${Number(settings().noteDepth)}` : 'ว่าง ไม่มีอะไรถูกส่ง';
     return `${len.toLocaleString()} ตัวอักษร · ${where}`;
 }
 
 /** สมุดจดเปลี่ยน: อัปเดตทั้งแผงและหน้าต่างลอย ยกเว้นช่องที่กำลังพิมพ์อยู่ (from) */
-function noteChanged(from = null) {
-    if (from !== 'win') renderNoteWin();
+function noteChanged(from = null, id = null) {
+    renderNoteWin(); // หน้าต่างไม่วาดทับช่องที่กำลังพิมพ์เอง และหน้าต่างของเล่มอื่นต้องเห็นสถานะส่งใหม่
     if ($root && !$root.hasClass('ayc-hidden')) {
-        if (from === 'panel') { updateNoteMeta(); renderStatus(); }
+        if (from === 'panel') { updateNoteMeta(id); renderStatus(); }
         else render();
     }
     updateWandBadge();
@@ -1368,7 +1508,7 @@ async function openPreviewSheet() {
     }
     const s = settings();
     const body = `
-<div class="ayc-meta"><span>${icon('fa-location-crosshairs')}${esc(whereText(s))}${noteActive() && s.enabled ? ` · สมุดจด ความลึก ${Number(s.noteDepth)}` : ''}</span>${tokens ? `<span>${icon('fa-coins')}${esc(tokens)}</span>` : ''}</div>
+<div class="ayc-meta"><span>${icon('fa-location-crosshairs')}${esc(whereText(s))}${noteActive() && s.enabled ? ` · สมุดจด${liveBooks().length > 1 ? ` ${liveBooks().length} เล่ม` : ''} ความลึก ${Number(s.noteDepth)}` : ''}</span>${tokens ? `<span>${icon('fa-coins')}${esc(tokens)}</span>` : ''}</div>
 ${shown ? `<pre class="ayc-preview">${esc(shown)}</pre>` : emptyState('fa-moon', s.enabled ? 'ยังไม่มีคำสั่งที่เปิดอยู่' : 'ส่วนขยายปิดอยู่', 'ตอนนี้ไม่มีอะไรถูกแทรกเข้า prompt')}`;
     const foot = `${shown ? `<button class="ayc-btn" data-act="copy-preview">${icon('fa-copy')} คัดลอก</button>` : ''}
 <button class="ayc-btn ayc-primary" data-x>เรียบร้อย</button>`;
@@ -1648,21 +1788,52 @@ function registerCommands() {
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'ayc-note',
-        returns: 'ข้อความในสมุดจดของแชทนี้',
-        unnamedArgumentList: [SlashCommandArgument.fromProps({ description: 'ข้อความที่จะเพิ่มเป็นบรรทัดใหม่ (ไม่ใส่ = เปิดสมุดจด)', typeList: [ARGUMENT_TYPE.STRING] })],
-        helpString: 'ไม่ใส่ข้อความ = เปิด/ปิดหน้าต่างสมุดจดแบบลอย · ใส่ข้อความ = เพิ่มเป็นบรรทัดใหม่ท้ายสมุดจด เช่น <code>/ayc-note {{user}} ซ่อนกุญแจไว้ใต้กระถาง</code>',
-        callback: (_args, value) => {
+        returns: 'ข้อความในสมุดจดเล่มนั้น',
+        namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({ name: 'name', description: 'ชื่อเล่ม (ไม่ใส่ = เล่มแรก) ถ้ายังไม่มีเล่มชื่อนี้และใส่ข้อความด้วย จะสร้างเล่มใหม่ให้', typeList: [ARGUMENT_TYPE.STRING] }),
+            SlashCommandNamedArgument.fromProps({ name: 'on', description: 'true = ส่งเล่มนี้ให้โมเดล · false = หยุดส่ง (ข้อความยังอยู่)', typeList: [ARGUMENT_TYPE.BOOLEAN] }),
+        ],
+        unnamedArgumentList: [SlashCommandArgument.fromProps({ description: 'ข้อความที่จะเพิ่มเป็นบรรทัดใหม่ (ไม่ใส่ = เปิด/ปิดหน้าต่าง)', typeList: [ARGUMENT_TYPE.STRING] })],
+        helpString: 'ไม่ใส่อะไร = เปิด/ปิดหน้าต่างสมุดจดแบบลอย · <code>name=ชื่อเล่ม</code> = เปิด/ปิดหน้าต่างของเล่มนั้น · ใส่ข้อความ = เพิ่มเป็นบรรทัดใหม่ท้ายเล่ม เช่น <code>/ayc-note {{user}} ซ่อนกุญแจไว้ใต้กระถาง</code> หรือ <code>/ayc-note name=ชั่วคราว ฝนตกทั้งคืน</code> · <code>on=false</code> หยุดส่งเล่มนั้นชั่วคราว เช่น <code>/ayc-note name=ชั่วคราว on=false</code>',
+        callback: (args, value) => {
             const line = String(value ?? '').trim();
-            if (!line) { toggleNoteWin(); refresh(); return noteOf().text; }
-            if (!hasChat()) { toastr.warning('ยังไม่ได้เปิดแชท'); return ''; }
-            if (noteOf().lock) { toastr.warning('สมุดจดของแชทนี้ติดมาจากแชทอื่น เปิดสมุดจดแล้วเลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); openNoteWin(); return ''; }
-            const cur = noteOf().text.replace(/\s+$/, '');
-            if (!setNote(cur ? `${cur}\n${line}` : line)) return '';
-            $root?.find('[data-ref="note"]').val(noteOf().text); // แผงเปิดค้างอยู่ก็เห็นบรรทัดใหม่ทันที
-            const wta = document.querySelector('#ayc-notewin textarea');
-            if (wta) wta.value = noteOf().text;
-            toastr.success('เพิ่มลงสมุดจดแล้ว', '', { timeOut: 1400 });
-            return noteOf().text;
+            const name = String(args?.name ?? '').trim();
+            const onArg = args?.on == null || args.on === '' ? null : !['false', 'off', '0', 'no'].includes(String(args.on).toLowerCase());
+            if (!hasChat()) {
+                if (!line && !name && onArg === null) { toggleNoteWin(); refresh(); return ''; }
+                toastr.warning('ยังไม่ได้เปิดแชท'); return '';
+            }
+            const find = () => {
+                if (!name) return booksOf()[0];
+                const n = name.toLowerCase();
+                const all = booksOf();
+                return all.find(b => bookTitle(b).toLowerCase() === n) ?? all.find(b => bookTitle(b).toLowerCase().includes(n)) ?? null;
+            };
+            let b = find();
+            if (!line && onArg === null) {
+                if (!b) { toastr.warning(`ไม่พบสมุดเล่ม “${name}”`); return ''; }
+                toggleNoteWin(name ? b.id : null); refresh();
+                return b.text;
+            }
+            if (noteLock()) { toastr.warning('สมุดจดของแชทนี้ติดมาจากแชทอื่น เปิดสมุดจดแล้วเลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); openNoteWin(); return ''; }
+            if (!b) {
+                if (!line) { toastr.warning(`ไม่พบสมุดเล่ม “${name}”`); return ''; }
+                const id = addBook({ title: name });
+                if (!id) return '';
+                b = bookOf(id);
+            }
+            if (onArg !== null) setNoteOn(b.id, onArg);
+            if (line) {
+                const cur = b.text.replace(/\s+$/, '');
+                if (!setNote(b.id, cur ? `${cur}\n${line}` : line)) return '';
+                // แผงหรือหน้าต่างที่เปิดค้างอยู่เห็นบรรทัดใหม่ทันที แม้ช่องกำลังโฟกัส
+                $root?.find(`[data-book="${b.id}"] [data-ref="note"]`).val(b.text);
+                setNoteWinText(b.id, b.text);
+                toastr.success(`เพิ่มลง “${bookTitle(b)}” แล้ว`, '', { timeOut: 1400 });
+            } else {
+                toastr.info(`${onArg ? 'ส่ง' : 'หยุดส่ง'} “${bookTitle(b)}” แล้ว`, '', { timeOut: 1400 });
+            }
+            return b.text;
         },
     }));
     toggleCmd('ayc-on', 'on', 'เปิดคำสั่ง OOC ตามชื่อ เช่น <code>/ayc-on ตอบสั้น</code>');
@@ -1742,9 +1913,13 @@ jQuery(async () => {
             save: () => ctx().saveSettingsDebounced(),
             info: () => {
                 const ok = hasChat();
-                return { hasChat: ok, chatId: ok ? curChatId() : '', who: ok ? (currentWho().name || curChatId()) : '', note: noteOf(), active: settings().enabled && noteActive() };
+                return { hasChat: ok, chatId: ok ? curChatId() : '', who: ok ? (currentWho().name || curChatId()) : '', lock: ok ? noteLock() : null };
             },
-            setText: (text, chatId) => setNote(text, chatId, 'win'),
+            books: () => booksOf(),
+            titleOf: bookTitle,
+            isLive: (id) => settings().enabled && bookLive(bookOf(id)),
+            addBook: () => addBook(),
+            setText: (id, text, chatId) => setNote(id, text, chatId, 'win'),
             setOn: setNoteOn,
             adopt: adoptNote,
             fresh: freshNote,
