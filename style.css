@@ -856,6 +856,17 @@ body.reduced-motion #ayc-notes > * { animation: none !important; }
 #ayc-notes > * .ayc-nw-pick > i { width: 16px; color: var(--ayc-dim); }
 #ayc-notes > * .ayc-nw-pick.ayc-on > i { color: var(--ayc-accent); }
 #ayc-notes > * .ayc-nw-pick > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ayc-notes > * .ayc-nw-pickname { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+#ayc-notes > * .ayc-nw-pickname > :is(span, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ayc-notes > * .ayc-nw-pickname > small { font-size: 11.5px; color: var(--ayc-dim); }
+#ayc-notes > * .ayc-nw-pickname > small.ayc-nw-peek-empty { font-style: italic; opacity: 0.75; }
+#ayc-notes > * .ayc-nw-menusep { height: 1px; margin: 3px 6px; background: var(--ayc-soft); flex: none; }
+#ayc-notes > * input.ayc-nw-rename {
+    min-height: 30px; padding: 2px 6px; font-weight: 650; /* 16px จาก .ayc-input: iOS ไม่ซูมเมื่อโฟกัส */
+    user-select: text; -webkit-user-select: text; touch-action: manipulation;
+}
+@media (pointer: fine) { #ayc-notes > * input.ayc-nw-rename { font-size: 14px; } }
+#ayc-notes > * input.ayc-nw-rename[hidden], #ayc-notes > .ayc-nw-renaming .ayc-nw-titletext :is(b, small) { display: none; }
 #ayc-notes > * .ayc-nw-sent { flex: none; font-size: 11px; color: var(--ayc-dim); white-space: nowrap; }
 #ayc-notes > * .ayc-nw-sent > i { color: var(--ayc-accent); }
 @media (hover: hover) { #ayc-notes > * .ayc-nw-pick:hover { background: var(--ayc-surface2); } }
@@ -867,10 +878,17 @@ body.reduced-motion #ayc-notes > * { animation: none !important; }
 #ayc-overlay .ayc-notebox.ayc-on { border-color: color-mix(in srgb, var(--ayc-accent) 45%, var(--ayc-soft)); }
 #ayc-overlay .ayc-bookhead { display: flex; align-items: center; gap: 4px; }
 #ayc-overlay .ayc-bookhead .ayc-switch { margin: 0 4px; }
+#ayc-overlay .ayc-booktitle-wrap { flex: 1; min-width: 0; position: relative; display: flex; align-items: center; margin: 0; cursor: text; }
 #ayc-overlay .ayc-booktitle {
-    flex: 1; min-width: 0; min-height: 36px; padding: 4px 8px;
+    flex: 1; min-width: 0; min-height: 36px; padding: 4px 28px 4px 8px;
     font-weight: 650; background: transparent; border-color: transparent;
 }
+/* ดินสอจาง ๆ บอกว่าชื่อแตะแก้ได้ (บนมือถือไม่มี hover ให้เห็นกรอบ) · ซ่อนตอนกำลังพิมพ์ */
+#ayc-overlay .ayc-booktitle-pen {
+    position: absolute; right: 9px; font-size: 11px; color: var(--ayc-dim); opacity: 0.8; pointer-events: none;
+}
+#ayc-overlay .ayc-booktitle:focus + .ayc-booktitle-pen { display: none; }
+#ayc-overlay .ayc-booktitle:focus { padding-right: 8px; }
 #ayc-overlay .ayc-booktitle:is(:hover, :focus):not([readonly]) { background: var(--ayc-field); border-color: var(--ayc-border); }
 #ayc-overlay .ayc-booktitle::placeholder { color: var(--ayc-fg); opacity: 0.85; }
 #ayc-overlay .ayc-bookhead .ayc-icon.ayc-on { color: var(--ayc-accent); background: var(--ayc-accent-soft); }

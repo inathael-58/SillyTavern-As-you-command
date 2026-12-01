@@ -1,6 +1,7 @@
 // notewin.js — หน้าต่างสมุดจดแบบลอย: จดไปพร้อมกับอ่านแชท ไม่มีพื้นหลังบังจอ
 // แชทหนึ่งมีสมุดได้หลายเล่ม แต่ละเล่มเปิดเป็นหน้าต่างของตัวเองได้ เปิดพร้อมกันหลายหน้าต่างก็ได้
 // ลากที่หัวเพื่อย้าย · ลากมุมขวาล่างเพื่อปรับขนาด · ย่อเหลือแค่หัว · ปุ่มรูปหนังสือเปิดเล่มอื่น
+// เมนูรูปหนังสือบอกบรรทัดแรกของแต่ละเล่ม (ไม่ต้องเปิดดูทีละเล่ม) และเปลี่ยนชื่อเล่มนี้ได้ที่หัวหน้าต่าง
 //
 // ตำแหน่งเป็น px จาก visualViewport (ไม่ใช้ % / bottom:0 / transform: <html> ของ ST มี transform ได้
 // ซึ่งทำให้ position:fixed อ้างอิง <html> แทนจอ ดู skill sillytavern-extension-overlays ข้อ 1)
@@ -185,7 +186,7 @@ function build(id) {
     el.setAttribute('role', 'dialog');
     el.innerHTML = `
 <div class="ayc-nw-head">
-  <span class="ayc-nw-title">${icon('fa-feather-pointed')}<span class="ayc-nw-titletext"><b data-ref="title"></b><small data-ref="who"></small></span></span>
+  <span class="ayc-nw-title">${icon('fa-feather-pointed')}<span class="ayc-nw-titletext"><b data-ref="title"></b><input class="ayc-input ayc-nw-rename" data-ref="rename" maxlength="40" enterkeyhint="done" aria-label="ชื่อเล่ม" hidden><small data-ref="who"></small></span></span>
   <label class="ayc-switch" title="ส่งให้โมเดล"><input type="checkbox" data-act="on"><span class="ayc-knob"></span><span class="ayc-sr">ส่งให้โมเดล</span></label>
   <button class="ayc-icon" data-act="books" title="สมุดเล่มอื่น" aria-label="สมุดเล่มอื่น" aria-haspopup="menu">${icon('fa-book')}</button>
   <button class="ayc-icon" data-act="min" title="ย่อ" aria-label="ย่อ">${icon('fa-window-minimize')}</button>
@@ -210,7 +211,12 @@ function build(id) {
         else if (act === 'min') { const g = geo(book); g.min = !g.min; host.save(); renderNoteWin(); }
         else if (act === 'books') toggleMenu(el);
         else if (act === 'pick') { closeMenu(el); toggleNoteWin(t.dataset.id); }
-        else if (act === 'add') { closeMenu(el); const nid = host.addBook(); if (nid) openNoteWin(nid); }
+        else if (act === 'add') {
+            closeMenu(el);
+            const nid = host.addBook();
+            if (nid) { openNoteWin(nid, { focus: false }); startRename(wins.get(nid)); } // ตั้งชื่อก่อน Enter = ใช้ชื่อเดิม
+        }
+        else if (act === 'rename') { closeMenu(el); startRename(el); }
         else if (act === 'adopt') host.adopt();
         else if (act === 'fresh') host.fresh();
         else if (act === 'panel') host.openPanel();
@@ -218,6 +224,12 @@ function build(id) {
     el.addEventListener('change', e => {
         if (e.target instanceof HTMLInputElement && e.target.dataset.act === 'on') host.setOn(el.dataset.book, e.target.checked);
     });
+    const ren = el.querySelector('[data-ref="rename"]');
+    ren.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); endRename(el, true); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); endRename(el, false); }
+    });
+    ren.addEventListener('blur', () => endRename(el, true));
     el.addEventListener('input', e => {
         const ta = e.target;
         if (!(ta instanceof HTMLTextAreaElement)) return;
@@ -225,7 +237,7 @@ function build(id) {
     });
     // แตะสองครั้งที่หัว = ย่อ/กางออก
     el.querySelector('.ayc-nw-head').addEventListener('dblclick', e => {
-        if (e.target instanceof Element && e.target.closest('button, label')) return;
+        if (e.target instanceof Element && e.target.closest('button, label, input')) return;
         const g = geo(el.dataset.book); g.min = !g.min; host.save(); renderNoteWin();
     });
 
@@ -252,12 +264,47 @@ function toggleMenu(el) {
     const rows = host.books().map(b => {
         const on = open.has(b.id);
         const live = host.isLive(b.id);
+        const peek = host.preview(b.id);
         return `<button class="ayc-nw-pick ${on ? 'ayc-on' : ''}" role="menuitemcheckbox" aria-checked="${on}" data-act="pick" data-id="${esc(b.id)}">
-  ${icon(on ? 'fa-square-check' : 'fa-square')}<span class="ayc-grow">${esc(host.titleOf(b))}</span>${live ? `<small class="ayc-nw-sent">${icon('fa-paper-plane')} ส่งอยู่</small>` : ''}</button>`;
+  ${icon(on ? 'fa-square-check' : 'fa-square')}<span class="ayc-grow ayc-nw-pickname"><span>${esc(host.titleOf(b))}</span><small class="${peek ? '' : 'ayc-nw-peek-empty'}">${esc(peek || 'ว่าง')}</small></span>${live ? `<small class="ayc-nw-sent">${icon('fa-paper-plane')} ส่งอยู่</small>` : ''}</button>`;
     }).join('');
+    const edit = info.hasChat && !info.lock;
     m.innerHTML = `<div class="ayc-nw-menuhead">เปิดหน้าต่างของเล่มไหน <small>เปิดพร้อมกันได้หลายเล่ม</small></div>${rows}
-${info.hasChat && !info.lock ? `<button class="ayc-nw-pick" role="menuitem" data-act="add">${icon('fa-plus')}<span class="ayc-grow">สมุดเล่มใหม่</span></button>` : ''}`;
+${edit ? `<div class="ayc-nw-menusep" role="separator"></div>
+<button class="ayc-nw-pick" role="menuitem" data-act="rename">${icon('fa-pen')}<span class="ayc-grow">เปลี่ยนชื่อเล่มนี้</span></button>
+<button class="ayc-nw-pick" role="menuitem" data-act="add">${icon('fa-plus')}<span class="ayc-grow">สมุดเล่มใหม่</span></button>` : ''}`;
     m.hidden = false;
+}
+
+// ───────────────────────── เปลี่ยนชื่อที่หัวหน้าต่าง ─────────────────────────
+
+/** ชื่อบนหัวกลายเป็นช่องพิมพ์ · Enter/แตะที่อื่น = บันทึก · Esc = ยกเลิก · เว้นว่าง = ใช้ชื่อตามลำดับ */
+function startRename(el) {
+    if (!el) return;
+    const info = host.info();
+    if (!info.hasChat || info.lock) return;
+    const b = host.books().find(x => x.id === el.dataset.book);
+    if (!b) return;
+    const g = geo(b.id);
+    if (g.min) { g.min = false; host.save(); renderNoteWin(); }
+    const inp = el.querySelector('[data-ref="rename"]');
+    inp.value = String(b.title ?? '');
+    inp.placeholder = String(b.title ?? '').trim() ? 'ชื่อเล่ม' : host.titleOf(b);
+    inp.dataset.chat = info.chatId;
+    el.classList.add('ayc-nw-renaming');
+    inp.hidden = false;
+    raise(el);
+    inp.focus({ preventScroll: true });
+    inp.select();
+}
+
+function endRename(el, commit) {
+    const inp = el.querySelector('[data-ref="rename"]');
+    if (inp.hidden) return;
+    inp.hidden = true;
+    el.classList.remove('ayc-nw-renaming');
+    if (commit) host.rename(el.dataset.book, inp.value.trim(), inp.dataset.chat);
+    renderNoteWin();
 }
 
 document.addEventListener('pointerdown', e => {

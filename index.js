@@ -15,7 +15,7 @@ import { initLauncher, refreshLooks, renderLauncher, updateLauncherBadge, resetL
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.7.0'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.7.1'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
 const FILES = ['index.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
@@ -643,7 +643,10 @@ function buildOverlay() {
         setNote(bookId(this), String(this.value), this.dataset.chat, 'panel');
     });
     $root.on('input', '[data-ref="book-title"]', function () {
-        renameBook(bookId(this), String(this.value), this.dataset.chat);
+        renameBook(bookId(this), String(this.value), this.dataset.chat, 'panel');
+    });
+    $root.on('keydown', '[data-ref="book-title"]', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); this.blur(); }
     });
     $root.on('change', '[data-act="note-on"]', function () { setNoteOn(bookId(this), this.checked); });
     $root.on('click', '[data-act="note-adopt"]', adoptNote);
@@ -658,7 +661,7 @@ function buildOverlay() {
         const id = addBook();
         if (!id) return;
         render();
-        requestAnimationFrame(() => $root.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus'));
+        requestAnimationFrame(() => focusBookTitle(id)); // ตั้งชื่อก่อน จะได้หาเจอทีหลัง (Enter = ใช้ชื่อเดิม)
     });
     $root.on('click', '[data-act="note-more"]', async function () {
         const id = bookId(this);
@@ -669,6 +672,7 @@ function buildOverlay() {
         const choice = await actionSheet({
             title: bookTitle(b), sub: 'สมุดจด',
             items: [
+                ...(locked ? [] : [{ value: 'rename', label: 'เปลี่ยนชื่อ', icon: 'fa-pen' }]),
                 { value: 'copy', label: 'คัดลอกข้อความ', icon: 'fa-copy' },
                 ...(locked ? [] : [{ value: 'dup', label: 'ทำสำเนาเป็นเล่มใหม่', icon: 'fa-clone' }]),
                 ...(many && !locked ? [{ value: 'up', label: 'เลื่อนขึ้น', icon: 'fa-arrow-up' }, { value: 'down', label: 'เลื่อนลง', icon: 'fa-arrow-down' }] : []),
@@ -677,7 +681,9 @@ function buildOverlay() {
                 ...(many && !locked ? [{ value: 'delete', label: 'ลบเล่มนี้', icon: 'fa-trash-can', danger: true }] : []),
             ],
         });
-        if (choice === 'copy') {
+        if (choice === 'rename') {
+            focusBookTitle(id);
+        } else if (choice === 'copy') {
             try { await navigator.clipboard.writeText(b.text); toastr.success('คัดลอกแล้ว', '', { timeOut: 1200 }); }
             catch { $root.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus').trigger('select'); toastr.info('เลือกข้อความไว้แล้ว กดคัดลอกเองได้เลย'); }
         } else if (choice === 'dup') {
@@ -962,7 +968,10 @@ function viewNotes() {
         return `
 <div class="ayc-card-plain ayc-notebox ${bookLive(b) ? 'ayc-on' : ''}" data-book="${esc(b.id)}">
   <div class="ayc-bookhead">
-    <input class="ayc-input ayc-booktitle" data-ref="book-title" data-chat="${chat}" value="${esc(String(b.title ?? ''))}" placeholder="${esc(bookTitle(b))}" maxlength="40" aria-label="ชื่อสมุด" ${lockInfo ? 'readonly' : ''}>
+    <label class="ayc-booktitle-wrap" title="${lockInfo ? '' : 'แตะเพื่อเปลี่ยนชื่อเล่ม'}">
+      <input class="ayc-input ayc-booktitle" data-ref="book-title" data-chat="${chat}" value="${esc(String(b.title ?? ''))}" placeholder="${esc(bookTitle(b))}" maxlength="40" enterkeyhint="done" aria-label="ชื่อสมุด (แตะเพื่อเปลี่ยน)" ${lockInfo ? 'readonly' : ''}>
+      ${lockInfo ? '' : icon('fa-pen ayc-booktitle-pen')}
+    </label>
     ${switchHtml(b.on, `data-act="note-on" ${lockInfo ? 'disabled' : ''}`, `ส่ง “${bookTitle(b)}” ให้โมเดล`)}
     <button class="ayc-icon ${winOpen ? 'ayc-on' : ''}" data-act="note-win" title="${winOpen ? 'ปิดหน้าต่างลอยของเล่มนี้' : 'เปิดเล่มนี้เป็นหน้าต่างลอย (จดไปพร้อมอ่านแชท)'}" aria-label="${winOpen ? 'ปิดหน้าต่างลอย' : 'เปิดเป็นหน้าต่างลอย'}" aria-pressed="${winOpen}">${icon(winOpen ? 'fa-window-restore' : 'fa-clone')}</button>
     <button class="ayc-icon" data-act="note-more" title="ตัวเลือก" aria-label="ตัวเลือก">${icon('fa-ellipsis-vertical')}</button>
@@ -1017,15 +1026,36 @@ function setNote(id, text, chatId = null, from = null) {
     return true;
 }
 
-function renameBook(id, title, chatId = null) {
-    if (chatId != null && chatId !== curChatId()) return;
-    if (noteLock()) return;
+/** เปลี่ยนชื่อเล่ม · from = 'panel' (กำลังพิมพ์ในแผง ไม่วาดทับ) หรือ 'win' (หน้าต่างลอย) */
+function renameBook(id, title, chatId = null, from = null) {
+    if (chatId != null && chatId !== curChatId()) return false;
+    if (noteLock()) return false;
+    const st = chatStore(true);
+    if (!st) return false;
     const b = booksOf(true).find(x => x.id === id);
-    if (!b) return;
-    b.title = title.slice(0, 40);
+    if (!b) return false;
+    b.title = String(title).slice(0, 40);
+    claimNote(st);
     save('chat');
     applyInjection();
-    renderNoteWin();
+    noteChanged(from, id);
+    return true;
+}
+
+/** เลื่อนไปที่ช่องชื่อของเล่มนี้ในแผงแล้วเลือกข้อความไว้ พิมพ์ทับได้เลย */
+function focusBookTitle(id) {
+    const inp = $root?.find(`[data-book="${id}"] [data-ref="book-title"]`)[0];
+    if (!(inp instanceof HTMLInputElement) || inp.readOnly) return;
+    inp.scrollIntoView({ block: 'nearest' });
+    inp.focus({ preventScroll: true });
+    inp.select();
+}
+
+/** บรรทัดแรกที่มีข้อความของเล่ม ไว้ดูว่าเล่มไหนจดเรื่องอะไรโดยไม่ต้องเปิด */
+function bookPreview(id) {
+    const text = String(bookOf(id)?.text ?? '');
+    const first = text.split('\n').map(l => l.trim()).find(Boolean) ?? '';
+    return first.replace(/^[-*•]\s*/, '').slice(0, 120);
 }
 
 /** เพิ่มเล่มใหม่ท้ายลิสต์ · คืน id หรือ null */
@@ -1917,6 +1947,8 @@ jQuery(async () => {
             },
             books: () => booksOf(),
             titleOf: bookTitle,
+            preview: bookPreview,
+            rename: (id, title, chatId) => renameBook(id, title, chatId, 'win'),
             isLive: (id) => settings().enabled && bookLive(bookOf(id)),
             addBook: () => addBook(),
             setText: (id, text, chatId) => setNote(id, text, chatId, 'win'),
