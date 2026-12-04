@@ -15,7 +15,7 @@ import { initLauncher, refreshLooks, renderLauncher, updateLauncherBadge, resetL
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.7.1'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.8.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
 const FILES = ['index.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
@@ -986,6 +986,10 @@ function viewNotes() {
 ${lock}
 <div class="ayc-books">${books.map(card).join('')}</div>
 ${lockInfo || books.length >= MAX_BOOKS ? '' : `<button class="ayc-btn ayc-mt ayc-wide" data-act="note-add">${icon('fa-plus')} เพิ่มสมุดเล่มใหม่</button>`}
+<div class="ayc-row ayc-mt">
+  <button class="ayc-btn" data-act="export" data-only="books" ${books.some(bookHasContent) ? '' : 'disabled'}>${icon('fa-file-export')} ส่งออกสมุด</button>
+  <button class="ayc-btn" data-act="import">${icon('fa-file-import')} นำเข้า</button>
+</div>
 <div class="ayc-hint">แยกเรื่องเป็นหลายเล่มได้ เช่น ข้อเท็จจริงถาวร / สิ่งที่ใช้ชั่วคราว / ไอเดียที่ยังไม่อยากให้บอทรู้ แต่ละเล่มมีสวิตช์ส่งของตัวเอง ปิดไว้ = เก็บข้อความไว้แต่ไม่ส่ง ไม่ต้องคัดลอกไปเก็บที่อื่น · ปุ่ม ${icon('fa-clone')} เปิดเล่มนั้นเป็นหน้าต่างลอย เปิดหลายเล่มพร้อมกันได้ · ต่างจากคำสั่ง: สมุดจดถูกส่งเป็น “ข้อเท็จจริงที่ต้องจำ” ไม่ใช่คำสั่งให้ทำตาม ส่งแยกที่ความลึก ${Number(settings().noteDepth)} (ปรับได้ในตั้งค่า) · ล็อกกับแชทนี้: ถ้าแชทถูกแตกกิ่งหรือคัดลอก สมุดที่ติดไปจะไม่ถูกส่งจนกว่าจะกด “ใช้กับแชทนี้” · ใช้ {{char}} {{user}} ได้ · เพิ่มบรรทัดจาก Quick Reply ด้วย <code>/ayc-note ข้อความ</code> หรือ <code>/ayc-note name=ชื่อเล่ม ข้อความ</code></div>`;
 }
 
@@ -1336,13 +1340,13 @@ function viewSettings() {
   <div class="ayc-hint">ตามธีม = ใช้สีจากธีม ST ที่ใช้อยู่ (สีเน้นมาจาก Quote Color) · สว่าง/มืด = พื้นสว่างหรือมืดของแผงเอง ไม่ว่าธีมจะเป็นแบบไหน แต่ยังใช้สีเน้นของธีม · มืดปรับมาสำหรับเล่นในห้องมืด: ตัวอักษรไม่ขาวจ้า ขอบจาง ช่องพิมพ์มืด สีเน้นนุ่มลง · สลับเร็ว ๆ ได้ที่ปุ่ม ${icon('fa-palette')} บนหัวแผง</div>
 </div>
 
-<h3 class="ayc-h">${icon('fa-box-archive')} สำรอง / ย้ายเครื่อง <small>ลิสต์ทุกแชท + คลังของฉัน</small></h3>
+<h3 class="ayc-h">${icon('fa-box-archive')} สำรอง / ย้ายเครื่อง <small>คำสั่ง คลัง และสมุดจด</small></h3>
 <div class="ayc-card-plain">
   <div class="ayc-row">
     <button class="ayc-btn" data-act="export">${icon('fa-file-export')} ส่งออก</button>
     <button class="ayc-btn" data-act="import">${icon('fa-file-import')} นำเข้า</button>
-    <input type="file" accept=".json,application/json" data-ref="import-file" hidden>
   </div>
+  <div class="ayc-hint">เลือกได้ว่าจะเอาอะไรไปบ้าง: ลิสต์ทุกแชท · คลังของฉัน · คำสั่งเฉพาะแชทนี้ · สมุดจดของแชทนี้ (ทุกเล่ม) ได้ไฟล์ JSON ไฟล์เดียว ไปกดนำเข้าในเครื่องใหม่ได้เลย ไม่ต้องสร้างใหม่ · นำเข้าแบบเพิ่มต่อ ไม่ลบของเดิม ของที่ซ้ำถูกข้าม · คำสั่งแชทนี้และสมุดจดลงแชทที่เปิดอยู่ตอนนำเข้า</div>
 </div>
 
 <h3 class="ayc-h">${icon('fa-code-branch')} เวอร์ชัน</h3>
@@ -1409,13 +1413,10 @@ function bindSettingsView() {
         after();
         toastr.success('คืนค่าแม่แบบแล้ว', '', { timeOut: 1400 });
     });
-    $root.on('click', '[data-act="export"]', exportData);
-    $root.on('click', '[data-act="import"]', () => $root.find('[data-ref="import-file"]').trigger('click'));
-    $root.on('change', '[data-ref="import-file"]', function () {
-        const f = this.files?.[0];
-        if (f) importData(f);
-        this.value = '';
+    $root.on('click', '[data-act="export"]', function () {
+        exportData(this.dataset.only ? new Set(String(this.dataset.only).split(',')) : null);
     });
+    $root.on('click', '[data-act="import"]', pickBackupFile);
     $root.on('click', '[data-act="vcheck"]', async () => {
         const remote = await checkForNewVersion(true);
         if (!remote) toastr.warning('อ่านเวอร์ชันบนเซิร์ฟเวอร์ไม่ได้');
@@ -1550,46 +1551,211 @@ ${shown ? `<pre class="ayc-preview">${esc(shown)}</pre>` : emptyState('fa-moon',
 }
 
 // ───────────────────────── export / import ─────────────────────────
+//
+// ไฟล์สำรองเลือกได้ว่าจะเอาอะไรไปบ้าง: ลิสต์ทุกแชท คลังของฉัน คำสั่งเฉพาะแชทนี้ สมุดจดของแชทนี้
+// ย้ายเครื่องแล้วนำเข้าได้เลยไม่ต้องสร้างใหม่ · นำเข้าแบบเพิ่มต่อ ไม่ลบของเดิม ข้ามรายการที่ซ้ำ (ชื่อ + ข้อความตรงกัน)
+// คำสั่งแชทนี้และสมุดจดลงแชทที่เปิดอยู่ตอนนำเข้า (version 1 มีแค่ global + myLibrary ยังนำเข้าได้)
 
-function exportData() {
-    const s = settings();
-    const data = { format: 'as-you-command', version: 1, global: s.global, myLibrary: s.myLibrary };
+const PARTS = [
+    ['global', 'fa-earth-asia', 'ลิสต์ทุกแชท', 'คำสั่ง'],
+    ['myLibrary', 'fa-book-bookmark', 'คลังของฉัน', 'แม่แบบ'],
+    ['chat', 'fa-comment-dots', 'คำสั่งเฉพาะแชทนี้', 'คำสั่ง'],
+    ['books', 'fa-feather-pointed', 'สมุดจดของแชทนี้', 'เล่ม'],
+];
+const CHAT_PARTS = new Set(['chat', 'books']);
+const bookHasContent = (b) => !!(String(b?.text ?? '').trim() || String(b?.title ?? '').trim());
+
+/** แผ่นเลือกส่วนที่จะส่งออก/นำเข้า · คืน Set ของส่วนที่เลือก หรือ null ถ้ายกเลิก */
+function partsSheet({ title, iconName, counts, reason, hint = '', top = '', ok, pre = null }) {
+    return new Promise(resolve => {
+        const rows = PARTS.map(([k, ic, label, unit]) => {
+            const why = reason(k);
+            const on = !why && (!pre || pre.has(k));
+            return `<div class="ayc-setrow ${why ? 'ayc-disabled' : ''}">
+    <div class="ayc-grow"><b>${icon(ic)} ${label}</b><small>${counts[k] ? `${counts[k]} ${unit}` : ''}${counts[k] && why ? ' · ' : ''}${esc(why)}</small></div>
+    ${switchHtml(on, `data-part="${k}" ${why ? 'disabled' : ''}`, label)}
+  </div>`;
+        }).join('');
+        const body = `${top}<div class="ayc-card-plain">${rows}</div>${hint ? `<div class="ayc-hint">${hint}</div>` : ''}`;
+        const foot = `<button class="ayc-btn" data-x>ยกเลิก</button>
+<button class="ayc-btn ayc-primary" data-act="parts-ok">${icon(iconName)} ${esc(ok)}</button>`;
+        const { $l, close } = formSheet(title, iconName, body, foot);
+        let done = false;
+        const finish = v => { if (done) return; done = true; close(); resolve(v); };
+        const sync = () => $l.find('[data-act="parts-ok"]').prop('disabled', !$l.find('[data-part]:checked').length);
+        $l.off('click').on('click', '[data-x]', () => finish(null));
+        $l.on('change', '[data-part]', sync);
+        $l.on('click', '[data-act="parts-ok"]', () => {
+            const picked = new Set($l.find('[data-part]:checked').map((_, el) => String(el.dataset.part)).get());
+            if (picked.size) finish(picked);
+        });
+        $l.data('close', () => finish(null));
+        sync();
+    });
+}
+
+function fileSafe(name) {
+    return String(name || '').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
+
+function downloadJson(data, filename) {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'as-you-command-backup.json';
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
+/** pre = ส่วนที่ติ๊กไว้ก่อน (เช่นกดจากแท็บสมุดจด = เฉพาะสมุดจด) */
+async function exportData(pre = null) {
+    const s = settings();
+    const chatOk = hasChat();
+    const books = chatOk ? booksOf().filter(bookHasContent) : [];
+    const counts = { global: s.global.length, myLibrary: s.myLibrary.length, chat: chatOk ? list('chat').length : 0, books: books.length };
+    const who = chatOk ? currentWho() : null;
+    const picked = await partsSheet({
+        title: 'ส่งออก', iconName: 'fa-file-export', ok: 'ส่งออก', counts, pre,
+        reason: k => (CHAT_PARTS.has(k) && !chatOk ? 'ยังไม่ได้เปิดแชท' : !counts[k] ? 'ว่าง' : ''),
+        hint: `ได้ไฟล์ JSON ไฟล์เดียว ย้ายไปเครื่องอื่นแล้วกด <b>นำเข้า</b> ได้เลย · คำสั่งแชทนี้และสมุดจดเอามาจากแชทที่เปิดอยู่${who?.name ? ` (${esc(who.name)})` : ''} ตอนนำเข้าจะลงแชทที่เปิดอยู่ในเครื่องนั้น · สมุดจดของแชทอื่นให้เปิดแชทนั้นแล้วส่งออกอีกไฟล์`,
+    });
+    if (!picked) return;
+    const data = { format: 'as-you-command', version: 2, exported: new Date().toISOString() };
+    if (picked.has('global')) data.global = s.global;
+    if (picked.has('myLibrary')) data.myLibrary = s.myLibrary;
+    if (picked.has('chat')) data.chat = list('chat');
+    if (picked.has('books')) data.books = books.map(b => ({ title: bookTitle(b), text: String(b.text ?? ''), on: !!b.on }));
+    const fromChat = picked.has('chat') || picked.has('books');
+    if (fromChat) data.from = { chat: curChatId(), bot: who?.name || '' };
+    const date = new Date().toISOString().slice(0, 10);
+    const tag = fromChat ? fileSafe(who?.name) : '';
+    downloadJson(data, `as-you-command${tag ? '-' + tag : ''}-${date}.json`);
+    const parts = PARTS.filter(([k]) => picked.has(k)).map(([k, , label]) => label);
+    toastr.success(parts.join(' · '), 'ส่งออกแล้ว', { timeOut: 2200 });
+}
+
+/** เลือกไฟล์สำรองจากเครื่อง (input เดียวใช้ร่วมกันทุกแท็บ) */
+function pickBackupFile() {
+    let inp = document.getElementById('ayc-import-file');
+    if (!(inp instanceof HTMLInputElement)) {
+        inp = document.createElement('input');
+        inp.type = 'file';
+        inp.accept = '.json,application/json';
+        inp.id = 'ayc-import-file';
+        inp.hidden = true;
+        document.body.appendChild(inp);
+        inp.addEventListener('change', () => {
+            const f = inp.files?.[0];
+            inp.value = '';
+            if (f) importData(f);
+        });
+    }
+    inp.click();
+}
+
 async function importData(file) {
+    let data;
     try {
-        const data = JSON.parse(await file.text());
+        data = JSON.parse(await file.text());
         if (data?.format !== 'as-you-command') throw new Error('not ours');
-        const s = settings();
-        const clean = (arr) => (Array.isArray(arr) ? arr : []).filter(x => x && typeof x.text === 'string');
-        const haveG = new Set(s.global.map(x => x.title + '\u0000' + x.text));
-        const haveL = new Set(s.myLibrary.map(x => x.title + '\u0000' + x.text));
-        let n = 0;
-        for (const x of clean(data.global)) {
-            if (haveG.has(x.title + '\u0000' + x.text)) continue;
-            s.global.push({ id: uid(), title: String(x.title || ''), text: x.text, enabled: !!x.enabled, once: !!x.once, group: String(x.group || ''), src: String(x.src || '') });
-            n++;
-        }
-        for (const x of clean(data.myLibrary)) {
-            if (haveL.has(x.title + '\u0000' + x.text)) continue;
-            s.myLibrary.push({ id: String(x.id || uid()), title: String(x.title || ''), text: x.text, once: !!x.once, group: String(x.group || '') });
-            n++;
-        }
-        ctx().saveSettingsDebounced();
-        applyInjection();
-        render();
-        toastr.success(n ? `นำเข้า ${n} รายการ` : 'ไม่มีรายการใหม่ (ซ้ำทั้งหมด)');
     } catch (err) {
         console.error(LOG, err);
         toastr.error('ไฟล์ไม่ใช่ข้อมูลของ As you command');
+        return;
+    }
+    const clean = (arr) => (Array.isArray(arr) ? arr : []).filter(x => x && typeof x.text === 'string' && x.text.trim());
+    const got = {
+        global: clean(data.global),
+        myLibrary: clean(data.myLibrary),
+        chat: clean(data.chat),
+        books: (Array.isArray(data.books) ? data.books : []).filter(b => b && typeof b.text === 'string' && bookHasContent(b)),
+    };
+    const counts = Object.fromEntries(PARTS.map(([k]) => [k, got[k].length]));
+    if (!Object.values(counts).some(Boolean)) { toastr.warning('ไฟล์นี้ไม่มีคำสั่งหรือสมุดจด'); return; }
+    if (!$root || $root.hasClass('ayc-hidden')) openOverlay();
+
+    const chatOk = hasChat();
+    const locked = chatOk && !!noteLock();
+    const who = chatOk ? currentWho() : null;
+    const from = data.from && typeof data.from === 'object' ? String(data.from.bot || '') : '';
+    const hasChatParts = counts.chat || counts.books;
+    const picked = await partsSheet({
+        title: 'นำเข้า', iconName: 'fa-file-import', ok: 'นำเข้า', counts,
+        reason: k => (!counts[k] ? 'ไม่มีในไฟล์'
+            : CHAT_PARTS.has(k) && !chatOk ? 'เปิดแชทที่จะใส่ก่อน แล้วนำเข้าอีกครั้ง'
+                : k === 'books' && locked ? 'สมุดของแชทนี้ติดมาจากแชทอื่น เลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน' : ''),
+        top: hasChatParts && chatOk ? `<div class="ayc-hint ayc-mb">${icon('fa-circle-info')} คำสั่งแชทนี้และสมุดจด${from ? `จาก “${esc(from)}”` : ''} จะลงแชทที่เปิดอยู่ตอนนี้${who?.name ? ` (${esc(who.name)})` : ''}</div>` : '',
+        hint: `เพิ่มต่อจากของเดิม ไม่ลบอะไร · รายการที่ชื่อและข้อความตรงกับที่มีอยู่แล้วจะถูกข้าม · สมุดจดมีได้สูงสุด ${MAX_BOOKS} เล่มต่อแชท`,
+    });
+    if (!picked) return;
+
+    const s = settings();
+    const key = (x) => String(x.title ?? '') + '\u0000' + x.text;
+    const done = [];
+    let dup = 0;
+    const take = (arr, have, push) => {
+        const seen = new Set(have.map(key));
+        let n = 0;
+        for (const x of arr) {
+            if (seen.has(key(x))) { dup++; continue; }
+            seen.add(key(x));
+            push(x);
+            n++;
+        }
+        return n;
+    };
+    const asItem = (x) => ({ id: uid(), title: String(x.title || ''), text: x.text, enabled: !!x.enabled, once: !!x.once, group: String(x.group || ''), src: String(x.src || '') });
+
+    if (picked.has('global')) {
+        const n = take(got.global, s.global, x => s.global.push(asItem(x)));
+        if (n) done.push(`ทุกแชท ${n}`);
+    }
+    if (picked.has('myLibrary')) {
+        const have = new Set(s.myLibrary.map(t => t.id));
+        const n = take(got.myLibrary, s.myLibrary, x => {
+            const id = x.id && !have.has(String(x.id)) ? String(x.id) : uid();
+            have.add(id);
+            s.myLibrary.push({ id, title: String(x.title || ''), text: x.text, once: !!x.once, group: String(x.group || '') });
+        });
+        if (n) done.push(`คลัง ${n}`);
+    }
+    if (picked.has('global') || picked.has('myLibrary')) ctx().saveSettingsDebounced();
+
+    let full = 0;
+    if (chatOk && (picked.has('chat') || picked.has('books'))) {
+        const st = chatStore(true);
+        if (picked.has('chat') && st) {
+            const n = take(got.chat, st.items, x => st.items.push(asItem(x)));
+            if (n) done.push(`แชทนี้ ${n}`);
+        }
+        if (picked.has('books') && st && !noteLock()) {
+            const books = booksOf(true);
+            const have = books.map(b => ({ title: bookTitle(b), text: String(b.text ?? '') }));
+            // แชทที่ยังไม่เคยจด (มีแต่เล่มแรกที่ว่าง): แทนที่เล่มว่างนั้น ไม่ต้องมีเล่มเปล่าค้างไว้ข้างบน
+            const blank = books.length === 1 && !bookHasContent(books[0]);
+            let first = true;
+            const n = take(got.books, have, b => {
+                if (first && blank) books.length = 0;
+                first = false;
+                if (books.length >= MAX_BOOKS) { full++; return; }
+                books.push({ id: books.length ? uid() : MAIN_BOOK, title: String(b.title || '').slice(0, 40), text: b.text, on: b.on !== false });
+            });
+            if (n - full) done.push(`สมุดจด ${n - full} เล่ม`);
+            claimNote(st);
+        }
+        save('chat');
+    }
+
+    applyInjection();
+    noteChanged();
+    render();
+    if (done.length) {
+        const extra = [dup ? `ข้ามที่ซ้ำ ${dup}` : '', full ? `สมุดเต็ม ${MAX_BOOKS} เล่ม ไม่ได้เพิ่ม ${full}` : ''].filter(Boolean).join(' · ');
+        toastr.success(done.join(' · ') + (extra ? `<br><small>${extra}</small>` : ''), 'นำเข้าแล้ว', { escapeHtml: false, timeOut: 3000 });
+    } else {
+        toastr.info(full ? `สมุดจดของแชทนี้เต็ม ${MAX_BOOKS} เล่มแล้ว` : 'ไม่มีรายการใหม่ (ซ้ำทั้งหมด)');
     }
 }
 
