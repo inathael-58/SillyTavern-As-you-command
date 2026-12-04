@@ -218,6 +218,7 @@ html.ayc-noscroll, html.ayc-noscroll body { overflow: hidden; }
 :is(#ayc-overlay, #ayc-notes > *) .ayc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 :is(#ayc-overlay, #ayc-notes > *) .ayc-mt { margin-top: 12px; }
 :is(#ayc-overlay, #ayc-notes > *) .ayc-hint { font-size: 12px; color: var(--ayc-dim); margin: 8px 2px 0; line-height: 1.45; }
+:is(#ayc-overlay, #ayc-notes > *) .ayc-mb { margin-bottom: 10px; }
 :is(#ayc-overlay, #ayc-notes > *) .ayc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /* ── buttons ── */
