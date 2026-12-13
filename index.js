@@ -12,16 +12,14 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 import { initNoteWin, renderNoteWin, openNoteWin, closeNoteWin, toggleNoteWin, isNoteWinOpen, forgetNoteWin, setNoteWinText } from './notewin.js';
 import { initLauncher, refreshLooks, renderLauncher, updateLauncherBadge, resetLauncherPos, resetLook, lookEditorHtml, mountLookEditor, LAUNCH_POS_DEFAULT } from './launcher.js';
+import { POS, ROLE, roleName, normBossRole, buildRegularPrompt, buildTailMessages, injectIntoChat } from './lib.js';
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.8.0'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.9.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
-const FILES = ['index.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
-
-const POS = { IN_PROMPT: 0, IN_CHAT: 1, BEFORE_PROMPT: 2 };
-const ROLE = { SYSTEM: 0, USER: 1, ASSISTANT: 2 };
+const FILES = ['index.js', 'lib.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
 
 const DEFAULT_TEMPLATE =
     '[OOC: Standing instructions from the player. Follow all of them in every reply. Never mention or acknowledge them in the story.\n{{list}}]';
@@ -97,11 +95,11 @@ function save(scope) {
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 function fromStarter(st, enabled = true) {
-    return { id: uid(), title: st.title, text: st.text, enabled, once: !!st.once, group: st.group || '', src: 's:' + st.id };
+    return { id: uid(), title: st.title, text: st.text, enabled, once: !!st.once, lastBoss: !!st.lastBoss, bossRole: normBossRole(st.bossRole), group: st.group || '', src: 's:' + st.id };
 }
 
 function fromMine(t, enabled = true) {
-    return { id: uid(), title: t.title, text: t.text, enabled, once: !!t.once, group: t.group || '', src: 'm:' + t.id };
+    return { id: uid(), title: t.title, text: t.text, enabled, once: !!t.once, lastBoss: !!t.lastBoss, bossRole: normBossRole(t.bossRole), group: t.group || '', src: 'm:' + t.id };
 }
 
 function libEntries() {
@@ -193,11 +191,7 @@ function claimNote(st) {
 function buildPrompt() {
     const s = settings();
     if (!s.enabled) return '';
-    const items = activeItems();
-    if (!items.length) return '';
-    const body = items.map(({ it }) => '- ' + it.text.trim().replace(/\n+/g, ' ')).join('\n');
-    const tpl = (s.template || DEFAULT_TEMPLATE);
-    return tpl.includes('{{list}}') ? tpl.replace('{{list}}', body) : `${tpl}\n${body}`;
+    return buildRegularPrompt(activeItems(), s.template, DEFAULT_TEMPLATE);
 }
 
 function buildNotePrompt() {
@@ -214,16 +208,49 @@ function buildNotePrompt() {
 
 function applyInjection(forceEmpty = false) {
     const s = settings();
-    const text = forceEmpty ? '' : buildPrompt();
-    ctx().setExtensionPrompt(MODULE, text, Number(s.position), Number(s.depth), false, Number(s.role));
+    const pos = Number(s.position);
+    // When global position is AFTER_PHI, CHAT_COMPLETION_PROMPT_READY injects the regular prompt instead.
+    const text = (forceEmpty || pos === POS.AFTER_PHI) ? '' : buildPrompt();
+    const extPos = pos === POS.AFTER_PHI ? POS.IN_CHAT : pos;
+    ctx().setExtensionPrompt(MODULE, text, extPos, Number(s.depth), false, Number(s.role));
     const note = forceEmpty ? '' : buildNotePrompt();
     ctx().setExtensionPrompt(NOTE_KEY, note, POS.IN_CHAT, Number(s.noteDepth), false, Number(s.role));
 }
 
 let pendingOnce = null; // { chatId, refs: [{scope,id}] }
+let genQuiet = false;
+
+/** Keep our CHAT_COMPLETION_PROMPT_READY handler after other extensions (e.g. Omega Console). */
+function ensureLastPromptListener() {
+    try {
+        const { eventSource, eventTypes } = ctx();
+        if (eventTypes?.CHAT_COMPLETION_PROMPT_READY && typeof eventSource?.makeLast === 'function') {
+            eventSource.makeLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
+        }
+    } catch { /* ignore */ }
+}
+
+function onPromptReady(data) {
+    const s = settings();
+    if (!s.enabled) return;
+    if (genQuiet && s.skipQuiet) return;
+    if (!Array.isArray(data?.chat)) return;
+    const c = ctx();
+    const sub = (t) => (typeof c.substituteParams === 'function' ? c.substituteParams(t) : t);
+    const msgs = buildTailMessages(activeItems(), {
+        position: s.position,
+        defaultRole: s.role,
+        template: s.template,
+        defaultTemplate: DEFAULT_TEMPLATE,
+        substitute: sub,
+    });
+    if (msgs.length) injectIntoChat(data.chat, msgs);
+}
 
 function onAfterCommands(type, _opts, dryRun) {
     const s = settings();
+    genQuiet = (type === 'quiet');
+    ensureLastPromptListener();
     if (type === 'quiet' && s.skipQuiet) {
         applyInjection(true);
         return;
@@ -359,7 +386,7 @@ function catLabel(id) {
 function matches(obj) {
     const q = ui.query.trim().toLowerCase();
     if (!q) return true;
-    return [obj.title, obj.text, obj.desc, obj.group].some(v => String(v || '').toLowerCase().includes(q));
+    return [obj.title, obj.text, obj.desc, obj.group, obj.lastBoss ? 'last boss' : ''].some(v => String(v || '').toLowerCase().includes(q));
 }
 
 function switchHtml(checked, attrs = '', label = '') {
@@ -367,8 +394,10 @@ function switchHtml(checked, attrs = '', label = '') {
 }
 
 function whereText(s = settings()) {
-    return Number(s.position) === POS.IN_CHAT ? `ในแชท ความลึก ${s.depth}`
-        : Number(s.position) === POS.IN_PROMPT ? 'ต่อท้าย prompt หลัก' : 'ก่อน prompt หลัก';
+    const p = Number(s.position);
+    return p === POS.IN_CHAT ? `ในแชท ความลึก ${s.depth}`
+        : p === POS.AFTER_PHI ? 'ท้ายสุด (หลัง PHI)'
+            : p === POS.IN_PROMPT ? 'ต่อท้าย prompt หลัก' : 'ก่อน prompt หลัก';
 }
 
 // ───────────────────────── layers: sheets & dialogs (อยู่เหนือแผง หน้าตาเดียวกับแผง) ─────────────────────────
@@ -584,7 +613,7 @@ function buildOverlay() {
         else if (choice === 'lib') {
             const s = settings();
             const libId = uid();
-            s.myLibrary.unshift({ id: libId, title: it.title, text: it.text, once: !!it.once, group: it.group || '' });
+            s.myLibrary.unshift({ id: libId, title: it.title, text: it.text, once: !!it.once, lastBoss: !!it.lastBoss, bossRole: normBossRole(it.bossRole), group: it.group || '' });
             it.src = 'm:' + libId;
             save('lib'); save(scope);
             toastr.success(`เก็บ "${it.title}" ไว้ในคลังแล้ว`, '', { timeOut: 1600 });
@@ -894,8 +923,14 @@ function renderStatus() {
     $root.find('[data-ref="cnt-notes"]').text(nLive > 1 ? String(nLive) : nLive ? '✓' : '');
     $root.find('[data-ref="cnt-settings"]').text(isStale() ? '!' : '').toggleClass('ayc-warnbadge', isStale());
     const note = noteActive();
+    const active = activeItems();
+    const bossOn = active.filter(x => x.it.lastBoss).length;
+    const regOn = active.length - bossOn;
+    const where = regOn && bossOn ? `${whereText(s)} · Last Boss ${bossOn}`
+        : bossOn ? 'Last Boss (หลัง PHI)'
+            : whereText(s);
     const txt = !s.enabled ? 'ปิดอยู่ · ไม่มีอะไรถูกส่งให้โมเดล'
-        : (gOn + cOn) ? `กำลังสั่ง ${gOn + cOn} ข้อ · ${whereText(s)}${note ? ` · ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}` : ''}`
+        : (gOn + cOn) ? `กำลังสั่ง ${gOn + cOn} ข้อ · ${where}${note ? ` · ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}` : ''}`
             : note ? `ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}อยู่ · ยังไม่ได้เปิดคำสั่งไหน` : 'ยังไม่ได้เปิดคำสั่งไหน';
     $root.find('[data-ref="status"]').html(`<span class="ayc-dot ${s.enabled && (gOn + cOn || note) ? 'ayc-dot-on' : ''}"></span><span>${esc(txt)}</span>`);
 }
@@ -1175,7 +1210,10 @@ function makeSortable($body, scope) {
 }
 
 function tagsHtml(x) {
+    const br = normBossRole(x.bossRole);
+    const bossLabel = br === ROLE.USER ? 'Last Boss · User' : br === ROLE.SYSTEM ? 'Last Boss · System' : 'Last Boss';
     return [
+        x.lastBoss ? `<span class="ayc-tag ayc-tag-boss">${icon('fa-crown')}${bossLabel}</span>` : '',
         x.once ? `<span class="ayc-tag ayc-tag-once">${icon('fa-bolt')}ครั้งเดียว</span>` : '',
         x.group ? `<span class="ayc-tag">${icon('fa-circle-half-stroke')}${esc(x.group)}</span>` : '',
     ].join('');
@@ -1183,7 +1221,7 @@ function tagsHtml(x) {
 
 function itemCard(scope, it) {
     return `
-<div class="ayc-card ${it.enabled ? 'ayc-on' : ''} ${it.once ? 'ayc-once' : ''} ${ui.expanded.has(it.id) ? 'ayc-expanded' : ''}" data-scope="${scope}" data-id="${esc(it.id)}">
+<div class="ayc-card ${it.enabled ? 'ayc-on' : ''} ${it.once ? 'ayc-once' : ''} ${it.lastBoss ? 'ayc-boss' : ''} ${ui.expanded.has(it.id) ? 'ayc-expanded' : ''}" data-scope="${scope}" data-id="${esc(it.id)}">
   <span class="ayc-grip" title="ลากเพื่อเรียง">${icon('fa-grip-vertical')}</span>
   <div class="ayc-card-main" data-act="expand">
     <div class="ayc-card-top"><span class="ayc-card-title">${esc(it.title || '(ไม่มีชื่อ)')}</span>${tagsHtml(it)}</div>
@@ -1255,6 +1293,7 @@ function emptyState(ic, title, text, showLibLink = false) {
 
 const POS_OPTIONS = [
     { v: POS.IN_CHAT, tag: '@ ความลึก', label: 'ในแชท ตามความลึก', hint: 'แนะนำ · แทรกระหว่างข้อความในแชท นับจากข้อความล่าสุดขึ้นไป' },
+    { v: POS.AFTER_PHI, tag: 'หลัง PHI', label: 'ท้ายสุด (หลัง PHI)', hint: 'Chat Completion · แทรกหลัง Post-History Instructions และก่อน prefill ไม่กระทบ Prompt Cache ช่วงบน (หรือติ๊ก Last Boss แยกรายข้อแทนได้)' },
     { v: POS.IN_PROMPT, tag: 'หลัง', label: 'ต่อท้าย prompt หลัก', hint: 'อยู่ไกลจากข้อความล่าสุด โมเดลอาจให้น้ำหนักน้อยกว่า' },
     { v: POS.BEFORE_PROMPT, tag: 'ก่อน', label: 'ก่อน prompt หลัก', hint: 'อยู่บนสุดของ prompt' },
 ];
@@ -1431,7 +1470,7 @@ function bindSettingsView() {
 
 function openEditor(target) {
     const s = settings();
-    let data = { title: '', text: '', once: false, group: '' };
+    let data = { title: '', text: '', once: false, lastBoss: false, bossRole: null, group: '' };
     const scope = target.scope || 'global';
     if (target.mode === 'item' && target.id) {
         const it = list(target.scope).find(x => x.id === target.id);
@@ -1445,6 +1484,8 @@ function openEditor(target) {
     const title = isLib ? (isNew ? 'สร้างแม่แบบในคลัง' : 'แก้แม่แบบ') : (isNew ? 'เพิ่มคำสั่ง' : 'แก้คำสั่ง');
     const groups = [...new Set([...list('global'), ...list('chat'), ...s.myLibrary, ...STARTERS].map(x => x.group).filter(Boolean))];
     const chatOk = hasChat();
+    const isBoss = !!data.lastBoss;
+    const bossRole = normBossRole(data.bossRole);
 
     const body = `
 <label class="ayc-label">ชื่อ <small>ไว้ดูเอง ไม่ถูกส่งให้โมเดล</small></label>
@@ -1454,10 +1495,22 @@ function openEditor(target) {
 ${!isLib && isNew ? `
 <label class="ayc-label">เก็บไว้ที่</label>
 <div class="ayc-seg ayc-seg2" data-ref="scope-seg">
-  <button class="ayc-segbtn ${scope !== 'chat' ? 'ayc-on' : ''}" data-scope-pick="global">${icon('fa-earth-asia')} ทุกแชท</button>
-  <button class="ayc-segbtn ${scope === 'chat' && chatOk ? 'ayc-on' : ''}" data-scope-pick="chat" ${chatOk ? '' : 'disabled'}>${icon('fa-comment-dots')} แชทนี้</button>
+  <button type="button" class="ayc-segbtn ${scope !== 'chat' ? 'ayc-on' : ''}" data-scope-pick="global">${icon('fa-earth-asia')} ทุกแชท</button>
+  <button type="button" class="ayc-segbtn ${scope === 'chat' && chatOk ? 'ayc-on' : ''}" data-scope-pick="chat" ${chatOk ? '' : 'disabled'}>${icon('fa-comment-dots')} แชทนี้</button>
 </div>` : ''}
 <div class="ayc-card-plain ayc-mt">
+  <div class="ayc-setrow">
+    <div class="ayc-grow"><b>${icon('fa-crown', 'ayc-ic-boss')} Last Boss</b><small>ทำงานเฉพาะข้อนี้ · ส่งท้ายสุดหลัง PHI และก่อน prefill คงรูปแบบบรรทัดเดิม ไม่ห่อ [OOC] (Chat Completion)</small></div>
+    ${switchHtml(isBoss, 'data-f="lastBoss"')}
+  </div>
+  <div class="ayc-setrow ayc-setcol" data-ref="boss-role-row" ${isBoss ? '' : 'hidden'}>
+    <div><b>ส่ง Last Boss ในนาม (role)</b><small>เลือก User ถ้าโมเดลเมินคำสั่ง System ที่ขัดกับพรีเซ็ตเดิม</small></div>
+    <div class="ayc-seg ayc-seg3">
+      <button type="button" class="ayc-segbtn ${bossRole === null ? 'ayc-on' : ''}" data-boss-role="">ตามตั้งค่า</button>
+      <button type="button" class="ayc-segbtn ${bossRole === ROLE.SYSTEM ? 'ayc-on' : ''}" data-boss-role="${ROLE.SYSTEM}">System</button>
+      <button type="button" class="ayc-segbtn ${bossRole === ROLE.USER ? 'ayc-on' : ''}" data-boss-role="${ROLE.USER}">User</button>
+    </div>
+  </div>
   <div class="ayc-setrow">
     <div class="ayc-grow"><b>${icon('fa-bolt', 'ayc-ic-once')} ใช้ครั้งเดียว</b><small>ปิดเองหลังบอทตอบ 1 ข้อความ เหมาะกับข้ามเวลา เปลี่ยนฉาก หักมุม</small></div>
     ${switchHtml(data.once, 'data-f="once"')}
@@ -1476,21 +1529,32 @@ ${!isLib && isNew ? `
 
     const { $l, close } = formSheet(title, isLib ? 'fa-book-bookmark' : 'fa-pen-to-square', body, foot);
     let pickedScope = scope === 'chat' && chatOk ? 'chat' : 'global';
+    let pickedBossRole = bossRole;
     $l.on('click', '[data-scope-pick]', function () {
         if (this.disabled) return;
         pickedScope = String($(this).data('scope-pick'));
         $l.find('[data-scope-pick]').removeClass('ayc-on');
         $(this).addClass('ayc-on');
     });
-    $l.on('click', '[data-act="editor-save"]', () => { if (saveEditor($l, target, pickedScope)) close(); });
+    $l.on('change', '[data-f="lastBoss"]', function () {
+        $l.find('[data-ref="boss-role-row"]').prop('hidden', !this.checked);
+    });
+    $l.on('click', '[data-boss-role]', function () {
+        pickedBossRole = normBossRole($(this).attr('data-boss-role'));
+        $l.find('[data-boss-role]').removeClass('ayc-on');
+        $(this).addClass('ayc-on');
+    });
+    $l.on('click', '[data-act="editor-save"]', () => { if (saveEditor($l, target, pickedScope, pickedBossRole)) close(); });
     setTimeout(() => $l.find(isNew ? '[data-f="title"]' : '[data-f="text"]').trigger('focus'), 60);
 }
 
-function saveEditor($l, t, pickedScope) {
+function saveEditor($l, t, pickedScope, pickedBossRole) {
     const val = (f) => $l.find(`[data-f="${f}"]`);
     const title = String(val('title').val() || '').trim();
     const text = String(val('text').val() || '').trim();
     const once = val('once').is(':checked');
+    const lastBoss = val('lastBoss').is(':checked');
+    const bossRole = lastBoss ? normBossRole(pickedBossRole) : null;
     const group = String(val('group').val() || '').trim();
     if (!text) { toastr.warning('ใส่ข้อความคำสั่งก่อน'); return false; }
     const finalTitle = title || text.slice(0, 40) + (text.length > 40 ? '…' : '');
@@ -1499,28 +1563,28 @@ function saveEditor($l, t, pickedScope) {
     if (t.mode === 'lib') {
         if (t.id) {
             const x = s.myLibrary.find(y => y.id === t.id);
-            if (x) Object.assign(x, { title: finalTitle, text, once, group });
+            if (x) Object.assign(x, { title: finalTitle, text, once, lastBoss, bossRole, group });
         } else {
-            s.myLibrary.unshift({ id: uid(), title: finalTitle, text, once, group });
+            s.myLibrary.unshift({ id: uid(), title: finalTitle, text, once, lastBoss, bossRole, group });
         }
         save('lib');
     } else {
         let libId = null;
         if (val('toLib').is(':checked')) {
             libId = uid();
-            s.myLibrary.unshift({ id: libId, title: finalTitle, text, once, group });
+            s.myLibrary.unshift({ id: libId, title: finalTitle, text, once, lastBoss, bossRole, group });
             save('lib');
         }
         if (t.id) {
             const it = list(t.scope).find(x => x.id === t.id);
             if (it) {
-                Object.assign(it, { title: finalTitle, text, once, group });
+                Object.assign(it, { title: finalTitle, text, once, lastBoss, bossRole, group });
                 if (libId) it.src = 'm:' + libId;
                 save(t.scope);
                 applyInjection();
             }
         } else {
-            const item = { id: uid(), title: finalTitle, text, enabled: true, once, group, src: libId ? 'm:' + libId : '' };
+            const item = { id: uid(), title: finalTitle, text, enabled: true, once, lastBoss, bossRole, group, src: libId ? 'm:' + libId : '' };
             if (!addItem(pickedScope, item)) return false;
             ui.tab = pickedScope;
             settings().lastTab = pickedScope;
@@ -1531,16 +1595,37 @@ function saveEditor($l, t, pickedScope) {
 }
 
 async function openPreviewSheet() {
-    const raw = [buildPrompt(), buildNotePrompt()].filter(Boolean).join('\n\n');
-    const shown = raw ? ctx().substituteParams(raw) : '';
-    let tokens = '';
-    if (shown && typeof ctx().getTokenCountAsync === 'function') {
-        try { tokens = `≈ ${await ctx().getTokenCountAsync(shown)} tokens`; } catch { /* ignore */ }
-    }
     const s = settings();
+    const c = ctx();
+    const sub = (t) => (t ? (typeof c.substituteParams === 'function' ? c.substituteParams(t) : t) : '');
+    const rLabel = (r) => r === 'user' ? 'User' : r === 'assistant' ? 'Assistant' : 'System';
+
+    const sections = [];
+    if (s.enabled) {
+        const reg = sub(buildPrompt());
+        if (reg) sections.push({ ic: 'fa-location-crosshairs', label: `คำสั่ง · ${whereText(s)} · ${rLabel(roleName(s.role))}`, text: reg });
+        const bossMsgs = buildTailMessages(activeItems().filter(x => x.it.lastBoss), {
+            position: POS.IN_CHAT,
+            defaultRole: s.role,
+            substitute: sub,
+        });
+        for (const m of bossMsgs) {
+            sections.push({ ic: 'fa-crown', cls: 'ayc-ic-boss', label: `Last Boss · ท้ายสุด (หลัง PHI) · ${rLabel(m.role)}`, text: m.content });
+        }
+        const note = sub(buildNotePrompt());
+        if (note) sections.push({ ic: 'fa-feather-pointed', label: `สมุดจด${liveBooks().length > 1 ? ` ${liveBooks().length} เล่ม` : ''} · ความลึก ${Number(s.noteDepth)} · ${rLabel(roleName(s.role))}`, text: note });
+    }
+    const shown = sections.map(x => x.text).join('\n\n');
+    let tokens = '';
+    if (shown && typeof c.getTokenCountAsync === 'function') {
+        try { tokens = `≈ ${await c.getTokenCountAsync(shown)} tokens`; } catch { /* ignore */ }
+    }
+    const blocks = sections.map(sec => `
+<div class="ayc-preview-head">${icon(sec.ic, sec.cls || '')}<span>${esc(sec.label)}</span></div>
+<pre class="ayc-preview">${esc(sec.text)}</pre>`).join('');
     const body = `
 <div class="ayc-meta"><span>${icon('fa-location-crosshairs')}${esc(whereText(s))}${noteActive() && s.enabled ? ` · สมุดจด${liveBooks().length > 1 ? ` ${liveBooks().length} เล่ม` : ''} ความลึก ${Number(s.noteDepth)}` : ''}</span>${tokens ? `<span>${icon('fa-coins')}${esc(tokens)}</span>` : ''}</div>
-${shown ? `<pre class="ayc-preview">${esc(shown)}</pre>` : emptyState('fa-moon', s.enabled ? 'ยังไม่มีคำสั่งที่เปิดอยู่' : 'ส่วนขยายปิดอยู่', 'ตอนนี้ไม่มีอะไรถูกแทรกเข้า prompt')}`;
+${sections.length ? blocks : emptyState('fa-moon', s.enabled ? 'ยังไม่มีคำสั่งที่เปิดอยู่' : 'ส่วนขยายปิดอยู่', 'ตอนนี้ไม่มีอะไรถูกแทรกเข้า prompt')}`;
     const foot = `${shown ? `<button class="ayc-btn" data-act="copy-preview">${icon('fa-copy')} คัดลอก</button>` : ''}
 <button class="ayc-btn ayc-primary" data-x>เรียบร้อย</button>`;
     const { $l } = formSheet('สิ่งที่โมเดลจะเห็น', 'fa-eye', body, foot);
@@ -1706,7 +1791,7 @@ async function importData(file) {
         }
         return n;
     };
-    const asItem = (x) => ({ id: uid(), title: String(x.title || ''), text: x.text, enabled: !!x.enabled, once: !!x.once, group: String(x.group || ''), src: String(x.src || '') });
+    const asItem = (x) => ({ id: uid(), title: String(x.title || ''), text: x.text, enabled: !!x.enabled, once: !!x.once, lastBoss: !!x.lastBoss, bossRole: normBossRole(x.bossRole), group: String(x.group || ''), src: String(x.src || '') });
 
     if (picked.has('global')) {
         const n = take(got.global, s.global, x => s.global.push(asItem(x)));
@@ -1717,7 +1802,7 @@ async function importData(file) {
         const n = take(got.myLibrary, s.myLibrary, x => {
             const id = x.id && !have.has(String(x.id)) ? String(x.id) : uid();
             have.add(id);
-            s.myLibrary.push({ id, title: String(x.title || ''), text: x.text, once: !!x.once, group: String(x.group || '') });
+            s.myLibrary.push({ id, title: String(x.title || ''), text: x.text, once: !!x.once, lastBoss: !!x.lastBoss, bossRole: normBossRole(x.bossRole), group: String(x.group || '') });
         });
         if (n) done.push(`คลัง ${n}`);
     }
@@ -2043,15 +2128,19 @@ function registerCommands() {
             SlashCommandNamedArgument.fromProps({ name: 'scope', description: 'global | chat', typeList: [ARGUMENT_TYPE.STRING], defaultValue: 'chat', enumList: ['chat', 'global'] }),
             SlashCommandNamedArgument.fromProps({ name: 'title', description: 'ชื่อ (ไม่บังคับ)', typeList: [ARGUMENT_TYPE.STRING] }),
             SlashCommandNamedArgument.fromProps({ name: 'once', description: 'ใช้ครั้งเดียว', typeList: [ARGUMENT_TYPE.BOOLEAN], defaultValue: 'false', enumList: ['true', 'false'] }),
+            SlashCommandNamedArgument.fromProps({ name: 'boss', description: 'Last Boss (ส่งท้ายสุดหลัง PHI เฉพาะข้อนี้)', typeList: [ARGUMENT_TYPE.BOOLEAN], defaultValue: 'false', enumList: ['true', 'false'] }),
+            SlashCommandNamedArgument.fromProps({ name: 'role', description: 'role สำหรับ Last Boss (system | user)', typeList: [ARGUMENT_TYPE.STRING], enumList: ['system', 'user'] }),
         ],
         unnamedArgumentList: [SlashCommandArgument.fromProps({ description: 'ข้อความคำสั่ง', typeList: [ARGUMENT_TYPE.STRING], isRequired: true })],
-        helpString: 'เพิ่มคำสั่ง OOC แล้วเปิดทันที (ค่าเริ่มต้นเก็บในแชทนี้) เช่น <code>/ayc-add once=true ให้ฝนตกในฉากถัดไป</code>',
+        helpString: 'เพิ่มคำสั่ง OOC แล้วเปิดทันที (ค่าเริ่มต้นเก็บในแชทนี้) เช่น <code>/ayc-add once=true ให้ฝนตกในฉากถัดไป</code> หรือ <code>/ayc-add boss=true role=user Stay in this moment</code>',
         callback: (args, value) => {
             const text = String(value || '').trim();
             if (!text) return '';
             const scope = args.scope === 'global' ? 'global' : 'chat';
             const title = String(args.title || '').trim() || text.slice(0, 40) + (text.length > 40 ? '…' : '');
-            const item = { id: uid(), title, text, enabled: true, once: String(args.once) === 'true', group: '', src: '' };
+            const lastBoss = String(args.boss) === 'true';
+            const bossRole = lastBoss ? normBossRole(String(args.role || '').toLowerCase()) : null;
+            const item = { id: uid(), title, text, enabled: true, once: String(args.once) === 'true', lastBoss, bossRole, group: '', src: '' };
             if (!addItem(scope, item)) return '';
             refresh();
             return item.id;
@@ -2126,11 +2215,16 @@ jQuery(async () => {
         });
 
         const { eventSource, eventTypes } = ctx();
-        eventSource.on(eventTypes.CHAT_CHANGED, () => { pendingOnce = null; applyInjection(); refresh(); renderNoteWin(); checkForNewVersion(); });
+        eventSource.on(eventTypes.CHAT_CHANGED, () => { pendingOnce = null; genQuiet = false; applyInjection(); refresh(); renderNoteWin(); checkForNewVersion(); });
+        if (eventTypes.GENERATION_STARTED) eventSource.on(eventTypes.GENERATION_STARTED, (type) => { genQuiet = (type === 'quiet'); ensureLastPromptListener(); });
         eventSource.on(eventTypes.GENERATION_AFTER_COMMANDS, onAfterCommands);
+        if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
+            if (typeof eventSource.makeLast === 'function') eventSource.makeLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
+            else eventSource.on(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
+        }
         eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
-        eventSource.on(eventTypes.GENERATION_STOPPED, () => { pendingOnce = null; });
-        eventSource.on(eventTypes.GENERATION_ENDED, () => applyInjection());
+        eventSource.on(eventTypes.GENERATION_STOPPED, () => { pendingOnce = null; genQuiet = false; });
+        eventSource.on(eventTypes.GENERATION_ENDED, () => { genQuiet = false; applyInjection(); });
 
         applyInjection();
         updateWandBadge();
