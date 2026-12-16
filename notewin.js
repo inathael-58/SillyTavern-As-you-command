@@ -10,6 +10,8 @@
 // ข้อมูลในเครื่อง (settings.noteWins): { [id เล่ม]: { open, x, y, w, h, min, t } }
 // สมุดเล่มแรกของทุกแชทมี id "main" จึงเปิดค้างข้ามแชทได้เหมือนเดิม เล่มอื่นจำแยกตามเล่ม
 
+import { groupBooksByFolder } from './lib.js';
+
 let host = null;
 let wrap = null;              // <div id="ayc-notes"> ที่ครอบทุกหน้าต่าง
 const wins = new Map();       // id เล่ม -> element
@@ -27,7 +29,7 @@ function area() {
 const M = 8; // ระยะห่างจากขอบจอ
 const MIN_W = 240, MIN_H = 150;
 const Z_BASE = 10040, Z_SPAN = 9; // ใต้แผงหลัก (10050): เปิดแผงทับได้เสมอ
-const KEEP = 60; // จำตำแหน่งของเล่มที่ปิดอยู่ไว้ได้กี่เล่ม
+const KEEP = 100; // จำตำแหน่งของเล่มที่ปิดอยู่ไว้ได้กี่เล่ม
 
 /** ข้อมูลหน้าต่างทั้งหมดในเครื่องนี้ (ย้ายจากรุ่นที่มีหน้าต่างเดียวให้ครั้งแรก) */
 function store() {
@@ -213,7 +215,9 @@ function build(id) {
         else if (act === 'pick') { closeMenu(el); toggleNoteWin(t.dataset.id); }
         else if (act === 'add') {
             closeMenu(el);
-            const nid = host.addBook();
+            const cur = host.books().find(x => x.id === book);
+            const curFolder = host.folderOf?.(cur)?.id || '';
+            const nid = host.addBook(curFolder);
             if (nid) { openNoteWin(nid, { focus: false }); startRename(wins.get(nid)); } // ตั้งชื่อก่อน Enter = ใช้ชื่อเดิม
         }
         else if (act === 'rename') { closeMenu(el); startRename(el); }
@@ -261,13 +265,22 @@ function toggleMenu(el) {
     if (g.min) { g.min = false; host.save(); renderNoteWin(); } // ย่ออยู่: กางก่อน เมนูจะได้มีที่
     const info = host.info();
     const open = new Set(openIds());
-    const rows = host.books().map(b => {
+    const folders = host.folders?.() || [];
+    const grouped = groupBooksByFolder(host.books(), folders, {
+        titleOf: host.titleOf,
+        isLive: b => host.isLive(b.id),
+        includeEmpty: false,
+    });
+    const rowHtml = (b) => {
         const on = open.has(b.id);
         const live = host.isLive(b.id);
         const peek = host.preview(b.id);
         return `<button class="ayc-nw-pick ${on ? 'ayc-on' : ''}" role="menuitemcheckbox" aria-checked="${on}" data-act="pick" data-id="${esc(b.id)}">
   ${icon(on ? 'fa-square-check' : 'fa-square')}<span class="ayc-grow ayc-nw-pickname"><span>${esc(host.titleOf(b))}</span><small class="${peek ? '' : 'ayc-nw-peek-empty'}">${esc(peek || 'ว่าง')}</small></span>${live ? `<small class="ayc-nw-sent">${icon('fa-paper-plane')} ส่งอยู่</small>` : ''}</button>`;
-    }).join('');
+    };
+    const rows = folders.length
+        ? grouped.groups.map(grp => `<div class="ayc-nw-folderhead">${icon(grp.isUncategorized ? 'fa-inbox' : 'fa-folder')}<span>${esc(grp.name)}</span><small>${grp.books.length}</small></div>${grp.books.map(rowHtml).join('')}`).join('')
+        : host.books().map(rowHtml).join('');
     const edit = info.hasChat && !info.lock;
     m.innerHTML = `<div class="ayc-nw-menuhead">เปิดหน้าต่างของเล่มไหน <small>เปิดพร้อมกันได้หลายเล่ม</small></div>${rows}
 ${edit ? `<div class="ayc-nw-menusep" role="separator"></div>
@@ -395,8 +408,9 @@ function renderOne(el, b, info, scheme) {
 
     el.querySelector('[data-ref="title"]').textContent = title;
     const who = el.querySelector('[data-ref="who"]');
-    who.textContent = info.hasChat ? info.who : 'ยังไม่ได้เปิดแชท';
-    who.title = info.hasChat ? `ผูกกับแชท: ${info.chatId}` : '';
+    const folder = host.folderOf?.(b) || null;
+    who.textContent = info.hasChat ? (folder ? `${info.who} · ${folder.name}` : info.who) : 'ยังไม่ได้เปิดแชท';
+    who.title = info.hasChat ? `ผูกกับแชท: ${info.chatId}${folder ? ` · โฟลเดอร์: ${folder.name}` : ''}` : '';
     const sw = el.querySelector('[data-act="on"]');
     sw.checked = b.on;
     sw.disabled = !info.hasChat || !!info.lock;

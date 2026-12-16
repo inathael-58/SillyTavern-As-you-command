@@ -124,3 +124,342 @@ export function injectIntoChat(chat, messages) {
     chat.splice(idx, 0, ...messages.map(m => ({ role: m.role, content: m.content })));
     return idx;
 }
+
+// ───────────────────────── notebook folders ─────────────────────────
+
+export const NO_FOLDER = '__none__';
+export const MAX_BOOKS = 100;
+export const MAX_FOLDERS = 30;
+export const FOLDER_NAME_MAX = 40;
+
+export function normalizeFolderName(name) {
+    return String(name ?? '').trim().slice(0, FOLDER_NAME_MAX);
+}
+
+export function findFolderByName(folders, name) {
+    const q = normalizeFolderName(name).toLowerCase();
+    if (!q || !Array.isArray(folders)) return null;
+    return folders.find(f => normalizeFolderName(f?.name).toLowerCase() === q) ?? null;
+}
+
+/** Return the book's folder ID if it still exists in `folders`, else `''`. */
+export function resolveBookFolderId(book, folders) {
+    const fid = String(book?.folder ?? '');
+    if (!fid || !Array.isArray(folders)) return '';
+    return folders.some(f => f?.id === fid) ? fid : '';
+}
+
+export function bookMatchesQuery(book, query, { titleOf = (b) => String(b?.title ?? ''), folderName = '' } = {}) {
+    const q = String(query ?? '').trim().toLowerCase();
+    if (!q) return true;
+    return [titleOf(book), book?.text, folderName].some(v => String(v ?? '').toLowerCase().includes(q));
+}
+
+/**
+ * Group and filter notebooks by folder while preserving folder and book order.
+ * Orphan folder IDs on books safely fall back to uncategorized (`NO_FOLDER`).
+ */
+export function groupBooksByFolder(books, folders, {
+    filter = 'all',
+    query = '',
+    titleOf = (b) => String(b?.title ?? ''),
+    isLive = () => false,
+    includeEmpty = true,
+} = {}) {
+    const allBooks = Array.isArray(books) ? books : [];
+    const allFolders = Array.isArray(folders) ? folders : [];
+    const q = String(query ?? '').trim();
+
+    const folderMap = new Map();
+    for (const f of allFolders) {
+        if (f?.id) folderMap.set(f.id, f);
+    }
+
+    const byFolder = new Map();
+    for (const f of allFolders) byFolder.set(f.id, []);
+    const uncatAll = [];
+
+    for (const b of allBooks) {
+        const fid = b?.folder && folderMap.has(b.folder) ? b.folder : '';
+        if (fid) byFolder.get(fid).push(b);
+        else uncatAll.push(b);
+    }
+
+    const countsByFolder = {};
+    for (const f of allFolders) {
+        const arr = byFolder.get(f.id) || [];
+        countsByFolder[f.id] = { total: arr.length, live: arr.filter(isLive).length };
+    }
+    const uncatLive = uncatAll.filter(isLive).length;
+
+    let activeFilter = filter || 'all';
+    if (activeFilter !== 'all' && activeFilter !== NO_FOLDER && !folderMap.has(activeFilter)) {
+        activeFilter = 'all';
+    }
+    if (!allFolders.length) activeFilter = 'all';
+
+    const groups = [];
+    let matchedCount = 0;
+
+    if (!allFolders.length) {
+        const matched = allBooks.filter(b => bookMatchesQuery(b, q, { titleOf, folderName: '' }));
+        matchedCount = matched.length;
+        if (matched.length || !q) {
+            groups.push({
+                id: '',
+                name: '',
+                isUncategorized: true,
+                books: matched,
+                totalCount: allBooks.length,
+                liveCount: allBooks.filter(isLive).length,
+            });
+        }
+    } else if (activeFilter === NO_FOLDER) {
+        const matched = uncatAll.filter(b => bookMatchesQuery(b, q, { titleOf, folderName: '' }));
+        matchedCount = matched.length;
+        if (matched.length || (!q && uncatAll.length > 0)) {
+            groups.push({
+                id: NO_FOLDER,
+                name: 'ไม่มีโฟลเดอร์',
+                isUncategorized: true,
+                books: matched,
+                totalCount: uncatAll.length,
+                liveCount: uncatLive,
+            });
+        }
+    } else if (activeFilter !== 'all') {
+        const f = folderMap.get(activeFilter);
+        const arr = byFolder.get(f.id) || [];
+        const matched = arr.filter(b => bookMatchesQuery(b, q, { titleOf, folderName: f.name }));
+        matchedCount = matched.length;
+        if (matched.length || (includeEmpty && !q)) {
+            groups.push({
+                id: f.id,
+                name: f.name,
+                isUncategorized: false,
+                books: matched,
+                totalCount: arr.length,
+                liveCount: countsByFolder[f.id].live,
+            });
+        }
+    } else {
+        for (const f of allFolders) {
+            const arr = byFolder.get(f.id) || [];
+            const matched = arr.filter(b => bookMatchesQuery(b, q, { titleOf, folderName: f.name }));
+            matchedCount += matched.length;
+            if (matched.length || (includeEmpty && !q)) {
+                groups.push({
+                    id: f.id,
+                    name: f.name,
+                    isUncategorized: false,
+                    books: matched,
+                    totalCount: arr.length,
+                    liveCount: countsByFolder[f.id].live,
+                });
+            }
+        }
+        const uncatMatched = uncatAll.filter(b => bookMatchesQuery(b, q, { titleOf, folderName: '' }));
+        matchedCount += uncatMatched.length;
+        if (uncatMatched.length) {
+            groups.push({
+                id: NO_FOLDER,
+                name: 'ไม่มีโฟลเดอร์',
+                isUncategorized: true,
+                books: uncatMatched,
+                totalCount: uncatAll.length,
+                liveCount: uncatLive,
+            });
+        }
+    }
+
+    return {
+        groups,
+        activeFilter,
+        matchedCount,
+        counts: {
+            all: allBooks.length,
+            uncategorized: uncatAll.length,
+            uncategorizedLive: uncatLive,
+            byFolder: countsByFolder,
+        },
+    };
+}
+
+/** Return `{ index, count }` of a book among siblings in the same folder. */
+export function bookSiblingPosition(books, id, folders) {
+    if (!Array.isArray(books)) return { index: -1, count: 0 };
+    const target = books.find(b => b?.id === id);
+    if (!target) return { index: -1, count: 0 };
+    const fid = resolveBookFolderId(target, folders);
+    const siblings = books.filter(b => resolveBookFolderId(b, folders) === fid);
+    return { index: siblings.indexOf(target), count: siblings.length };
+}
+
+/** Swap a book with its previous/next sibling within the same folder in place. */
+export function moveBookInFolder(books, id, dir, folders) {
+    if (!Array.isArray(books) || !dir) return false;
+    const step = dir < 0 ? -1 : 1;
+    const targetIdx = books.findIndex(b => b?.id === id);
+    if (targetIdx < 0) return false;
+    const fid = resolveBookFolderId(books[targetIdx], folders);
+    const siblingIndices = [];
+    for (let i = 0; i < books.length; i++) {
+        if (resolveBookFolderId(books[i], folders) === fid) siblingIndices.push(i);
+    }
+    const pos = siblingIndices.indexOf(targetIdx);
+    const nextPos = pos + step;
+    if (nextPos < 0 || nextPos >= siblingIndices.length) return false;
+    const a = siblingIndices[pos];
+    const b = siblingIndices[nextPos];
+    [books[a], books[b]] = [books[b], books[a]];
+    return true;
+}
+
+/** Swap a folder up or down in `folders` in place. */
+export function moveFolder(folders, id, dir) {
+    if (!Array.isArray(folders) || !dir) return false;
+    const i = folders.findIndex(f => f?.id === id);
+    const j = i + (dir < 0 ? -1 : 1);
+    if (i < 0 || j < 0 || j >= folders.length) return false;
+    [folders[i], folders[j]] = [folders[j], folders[i]];
+    return true;
+}
+
+/** Delete a folder while moving all its books safely to uncategorized (`''`). */
+export function deleteFolderFromState(books, folders, folderId) {
+    if (!Array.isArray(folders)) return { removed: null, movedCount: 0 };
+    const i = folders.findIndex(f => f?.id === folderId);
+    if (i < 0) return { removed: null, movedCount: 0 };
+    const [removed] = folders.splice(i, 1);
+    let movedCount = 0;
+    if (Array.isArray(books)) {
+        for (const b of books) {
+            if (b && b.folder === folderId) {
+                b.folder = '';
+                movedCount++;
+            }
+        }
+    }
+    return { removed, movedCount };
+}
+
+/** Build JSON-safe export payload for books and their folders. */
+export function buildBooksExport(books, folders, { titleOf = (b) => String(b?.title ?? '') } = {}) {
+    const allFolders = Array.isArray(folders) ? folders : [];
+    const nameById = new Map();
+    const outFolders = [];
+    for (const f of allFolders) {
+        const name = normalizeFolderName(f?.name);
+        if (f?.id && name) {
+            nameById.set(f.id, name);
+            outFolders.push({ name });
+        }
+    }
+    const outBooks = (Array.isArray(books) ? books : []).map(b => {
+        const folderName = b?.folder ? (nameById.get(b.folder) || '') : '';
+        const row = { title: titleOf(b), text: String(b?.text ?? ''), on: !!b?.on };
+        if (folderName) row.folder = folderName;
+        return row;
+    });
+    return { books: outBooks, folders: outFolders };
+}
+
+/**
+ * Pure import planner for notebooks + folders.
+ * Deduplicates books by `title + \0 + text`, reuses existing folders by name
+ * (case-insensitive), creates missing folders up to `maxFolders`, and respects
+ * `maxBooks` (accounting for replacing an initial blank book).
+ */
+export function planBookImport(incomingBooks, incomingFolders, existingBooks, existingFolders, {
+    titleOf = (b) => String(b?.title ?? ''),
+    bookHasContent = (b) => !!(String(b?.text ?? '').trim() || String(b?.title ?? '').trim()),
+    maxBooks = MAX_BOOKS,
+    maxFolders = MAX_FOLDERS,
+    makeId = () => Math.random().toString(36).slice(2, 10),
+    mainBookId = 'main',
+} = {}) {
+    const curBooks = Array.isArray(existingBooks) ? existingBooks : [];
+    const curFolders = Array.isArray(existingFolders) ? existingFolders : [];
+    const inBooks = Array.isArray(incomingBooks) ? incomingBooks : [];
+    const inFolders = Array.isArray(incomingFolders) ? incomingFolders : [];
+
+    const nameToId = new Map();
+    for (const f of curFolders) {
+        const norm = normalizeFolderName(f?.name);
+        if (f?.id && norm) nameToId.set(norm.toLowerCase(), f.id);
+    }
+
+    const foldersToAdd = [];
+    let folderCount = curFolders.length;
+    let skippedFoldersFull = 0;
+
+    const ensureFolder = (rawName) => {
+        const name = normalizeFolderName(rawName);
+        if (!name) return '';
+        const key = name.toLowerCase();
+        if (nameToId.has(key)) return nameToId.get(key);
+        if (folderCount >= maxFolders) {
+            skippedFoldersFull++;
+            return '';
+        }
+        const id = makeId();
+        folderCount++;
+        nameToId.set(key, id);
+        foldersToAdd.push({ id, name });
+        return id;
+    };
+
+    for (const f of inFolders) {
+        ensureFolder(typeof f === 'string' ? f : f?.name);
+    }
+
+    const dedupKey = (title, text) => String(title ?? '') + '\u0000' + String(text ?? '');
+    const seen = new Set(curBooks.map(b => dedupKey(titleOf(b), b?.text)));
+    const blank = curBooks.length === 1 && !bookHasContent(curBooks[0]);
+
+    const booksToAdd = [];
+    let skippedDup = 0;
+    let skippedFull = 0;
+    let replaceBlank = false;
+    let totalCount = curBooks.length;
+
+    for (const b of inBooks) {
+        if (!b || typeof b.text !== 'string' || !bookHasContent(b)) continue;
+        const k = dedupKey(b.title, b.text);
+        if (seen.has(k)) {
+            skippedDup++;
+            continue;
+        }
+        seen.add(k);
+        const effectiveCount = replaceBlank ? totalCount : (blank ? 0 : totalCount);
+        if (effectiveCount >= maxBooks) {
+            skippedFull++;
+            continue;
+        }
+        if (blank && !replaceBlank) {
+            replaceBlank = true;
+            totalCount = 0;
+        }
+        const folderId = ensureFolder(b.folder);
+        const id = totalCount === 0 ? mainBookId : makeId();
+        totalCount++;
+        const entry = {
+            id,
+            title: String(b.title || '').slice(0, 40),
+            text: b.text,
+            on: b.on !== false,
+        };
+        if (folderId) entry.folder = folderId;
+        booksToAdd.push(entry);
+    }
+
+    return {
+        foldersToAdd,
+        booksToAdd,
+        replaceBlank,
+        skippedDup,
+        skippedFull,
+        skippedFoldersFull,
+    };
+}
+
