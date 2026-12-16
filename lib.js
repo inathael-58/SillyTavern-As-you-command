@@ -463,3 +463,117 @@ export function planBookImport(incomingBooks, incomingFolders, existingBooks, ex
     };
 }
 
+// ───────────────────────── bot scope ─────────────────────────
+
+/** Ordered command scopes from broadest to most specific. */
+export const SCOPES = Object.freeze(['global', 'bot', 'chat']);
+
+/**
+ * Resolve the active character or group identity for the "บอทนี้" scope.
+ * Returns `{ key, name, isGroup }` or `null` when no bot/group is open.
+ * Key format matches `currentWho()` (`c:<avatar>` or `g:<groupId>`).
+ */
+export function resolveBotIdentity({
+    groupId = null,
+    groups = [],
+    characterId = null,
+    characters = [],
+    name2 = '',
+    hasChat = false,
+} = {}) {
+    if (groupId != null && String(groupId) !== '') {
+        const gid = String(groupId);
+        const g = Array.isArray(groups) ? groups.find(x => String(x?.id) === gid) : null;
+        return { key: 'g:' + gid, name: String(g?.name || 'แชทกลุ่ม'), isGroup: true };
+    }
+    const ch = characterId != null && characterId !== '' ? characters?.[characterId] : null;
+    if (ch) {
+        const raw = String(ch.avatar || ch.name || name2 || '').trim();
+        if (!raw) return null;
+        return { key: 'c:' + raw, name: String(ch.name || name2 || raw).trim(), isGroup: false };
+    }
+    if (hasChat) {
+        const raw = String(name2 || '').trim();
+        if (raw) return { key: 'c:' + raw, name: raw, isGroup: false };
+    }
+    return null;
+}
+
+/** Expand a scope argument (`global | bot | chat | all`) into ordered scope names. */
+export function resolveScopeFilter(scope) {
+    if (scope === 'global' || scope === 'bot' || scope === 'chat') return [scope];
+    return [...SCOPES];
+}
+
+const isValidItem = (x) => !!(x && typeof x.text === 'string' && x.text.trim());
+
+/** Count non-empty bots and total valid items in a `{ [botKey]: Item[] }` map. */
+export function countBotItems(botsMap) {
+    if (!botsMap || typeof botsMap !== 'object' || Array.isArray(botsMap)) {
+        return { botCount: 0, itemCount: 0 };
+    }
+    let botCount = 0;
+    let itemCount = 0;
+    for (const [k, arr] of Object.entries(botsMap)) {
+        if (!k || !Array.isArray(arr)) continue;
+        const valid = arr.filter(isValidItem);
+        if (valid.length) {
+            botCount++;
+            itemCount += valid.length;
+        }
+    }
+    return { botCount, itemCount };
+}
+
+/** Build a clean `{ [botKey]: Item[] }` payload for JSON export, omitting empty entries. */
+export function cleanBotsExport(botsMap) {
+    const out = {};
+    if (!botsMap || typeof botsMap !== 'object' || Array.isArray(botsMap)) return out;
+    for (const [k, arr] of Object.entries(botsMap)) {
+        if (!k || !Array.isArray(arr)) continue;
+        const valid = arr.filter(isValidItem);
+        if (valid.length) out[k] = valid;
+    }
+    return out;
+}
+
+/**
+ * Pure import planner for per-bot commands (`{ [botKey]: Item[] }`).
+ * Deduplicates items per bot by `title + \0 + text` without deleting existing entries.
+ */
+export function planBotsImport(incomingBots, existingBots, { asItem = (x) => ({ ...x }) } = {}) {
+    const dedupKey = (x) => String(x?.title ?? '') + '\u0000' + String(x?.text ?? '');
+    const entriesToAdd = [];
+    let addedItems = 0;
+    let skippedDup = 0;
+    const cleanIn = cleanBotsExport(incomingBots);
+    const curMap = existingBots && typeof existingBots === 'object' && !Array.isArray(existingBots) ? existingBots : {};
+
+    for (const [botKey, arr] of Object.entries(cleanIn)) {
+        const have = Array.isArray(curMap[botKey]) ? curMap[botKey] : [];
+        const seen = new Set(have.map(dedupKey));
+        const toAdd = [];
+        for (const x of arr) {
+            const k = dedupKey(x);
+            if (seen.has(k)) {
+                skippedDup++;
+                continue;
+            }
+            seen.add(k);
+            toAdd.push(asItem(x));
+        }
+        if (toAdd.length) {
+            entriesToAdd.push({ botKey, items: toAdd });
+            addedItems += toAdd.length;
+        }
+    }
+
+    return {
+        entriesToAdd,
+        addedItems,
+        touchedBots: entriesToAdd.length,
+        skippedDup,
+    };
+}
+
+

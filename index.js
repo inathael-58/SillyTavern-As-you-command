@@ -1,10 +1,10 @@
 // As you command — คลังคำสั่ง OOC แบบติ๊กเปิด/ปิด สำหรับ SillyTavern
 // คำสั่งที่เปิดไว้จะถูก inject ใหม่ทุกเทิร์นที่ความลึกคงที่ จึงไม่ถูกดันหายไปกับประวัติแชท
-// เก็บได้ 2 ขอบเขต: ทุกแชท (extension settings) และเฉพาะแชทนี้ (chat metadata)
+// เก็บได้ 3 ขอบเขต: ทุกแชท (extension settings), เฉพาะบอทนี้ (extension settings ตามบอท/กลุ่ม) และเฉพาะแชทนี้ (chat metadata)
 // สมุดจด: ข้อความอิสระหลายเล่มต่อแชท (chat metadata) แต่ละเล่มเปิด/ปิดการส่งเองได้ และเปิดเป็นหน้าต่างลอยแยกกันได้
 // ส่งแยกจากคำสั่ง ห่อเป็นข้อเท็จจริงให้จำ ไม่ใช่คำสั่ง
 //
-// หน้าตา: แอปเต็มจอบนมือถือ มีแถบเมนูล่าง (ทุกแชท / แชทนี้ / คลัง / ตั้งค่า) และเป็นหน้าต่างกลางจอบนจอกว้าง
+// หน้าตา: แอปเต็มจอบนมือถือ มีแถบเมนูล่าง (ทุกแชท / บอทนี้ / แชทนี้ / สมุดจด / คลัง / ตั้งค่า) และเป็นหน้าต่างกลางจอบนจอกว้าง
 // สีตามธีม ST หรือเลือกสว่าง/มืดเองได้ในหน้า ตั้งค่า
 
 import { STARTERS, CATEGORIES } from './starters.js';
@@ -18,11 +18,12 @@ import {
     normalizeFolderName, findFolderByName, resolveBookFolderId, groupBooksByFolder,
     bookSiblingPosition, moveBookInFolder, moveFolder, deleteFolderFromState,
     buildBooksExport, planBookImport,
+    SCOPES, resolveBotIdentity, resolveScopeFilter, countBotItems, cleanBotsExport, planBotsImport,
 } from './lib.js';
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.10.0'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.11.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
 const FILES = ['index.js', 'lib.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
@@ -53,10 +54,14 @@ const DEFAULTS = {
     launcherPos: LAUNCH_POS_DEFAULT,
     launcherLook: null, // เติมจาก LOOK_DEFAULT ใน launcher.js
     global: [],
+    bots: {}, // { [botKey]: Item[] } คำสั่งเฉพาะบอท/กลุ่ม ติดตัวไปทุกแชทและทุกรูทของบอทนั้น
     myLibrary: [],
     seeded: false,
     lastTab: 'global',
 };
+
+const SCOPE_LABEL = { global: 'ทุกแชท', bot: 'บอทนี้', chat: 'แชทนี้' };
+const SCOPE_ICON = { global: 'fa-earth-asia', bot: 'fa-robot', chat: 'fa-comment-dots' };
 
 const ctx = () => SillyTavern.getContext();
 
@@ -69,6 +74,7 @@ function settings() {
     for (const [k, v] of Object.entries(DEFAULTS)) {
         if (s[k] === undefined) s[k] = structuredClone(v);
     }
+    if (!s.bots || typeof s.bots !== 'object' || Array.isArray(s.bots)) s.bots = {};
     if (!s.seeded) {
         s.global = STARTERS.filter(x => x.seed).map(x => fromStarter(x, false));
         s.seeded = true;
@@ -79,6 +85,41 @@ function settings() {
 
 function hasChat() {
     try { return !!ctx().getCurrentChatId(); } catch { return false; }
+}
+
+/** บอท/กลุ่มที่เลือกอยู่ตอนนี้ · คืน { key, name, isGroup } หรือ null ถ้ายังไม่ได้เลือก */
+function currentBot() {
+    try {
+        const c = ctx();
+        return resolveBotIdentity({
+            groupId: c.groupId,
+            groups: c.groups,
+            characterId: c.characterId,
+            characters: c.characters,
+            name2: c.name2,
+            hasChat: hasChat(),
+        });
+    } catch { return null; }
+}
+
+function hasBot() { return !!currentBot(); }
+
+function botStore(create = false) {
+    const bot = currentBot();
+    if (!bot) return null;
+    const bots = settings().bots;
+    if (!Array.isArray(bots[bot.key])) {
+        if (!create) return null;
+        bots[bot.key] = [];
+    }
+    return bots[bot.key];
+}
+
+function pruneBotStore() {
+    const bot = currentBot();
+    if (!bot) return;
+    const bots = settings().bots;
+    if (Array.isArray(bots[bot.key]) && bots[bot.key].length === 0) delete bots[bot.key];
 }
 
 function chatStore(create = true) {
@@ -92,11 +133,12 @@ function chatStore(create = true) {
 
 function list(scope) {
     if (scope === 'global') return settings().global;
+    if (scope === 'bot') return botStore(false) ?? [];
     return chatStore(false)?.items ?? [];
 }
 
 function save(scope) {
-    if (scope === 'global' || scope === 'lib') ctx().saveSettingsDebounced();
+    if (scope === 'global' || scope === 'bot' || scope === 'lib') ctx().saveSettingsDebounced();
     else ctx().saveMetadataDebounced();
 }
 
@@ -119,7 +161,7 @@ function libEntries() {
 
 function activeItems() {
     const out = [];
-    for (const scope of ['global', 'chat']) {
+    for (const scope of SCOPES) {
         for (const it of list(scope)) {
             if (it.enabled && String(it.text || '').trim()) out.push({ scope, it });
         }
@@ -135,11 +177,9 @@ const curChatId = () => String(ctx().getCurrentChatId() ?? '');
 
 /** บอท/กลุ่มของแชทที่เปิดอยู่ */
 function currentWho() {
+    const bot = currentBot();
+    if (bot) return { key: bot.key, name: bot.name };
     const c = ctx();
-    if (c.groupId) {
-        const g = (c.groups || []).find(x => String(x.id) === String(c.groupId));
-        return { key: 'g:' + c.groupId, name: g?.name || 'แชทกลุ่ม' };
-    }
     const ch = c.characters?.[c.characterId];
     return { key: 'c:' + (ch?.avatar || c.name2 || ''), name: ch?.name || c.name2 || '' };
 }
@@ -366,7 +406,7 @@ function setEnabled(scope, id, on) {
     it.enabled = on;
     const touched = new Set([scope]);
     if (on && it.group) {
-        for (const sc of ['global', 'chat']) {
+        for (const sc of SCOPES) {
             for (const other of list(sc)) {
                 if (other !== it && other.enabled && other.group === it.group) {
                     other.enabled = false;
@@ -385,6 +425,10 @@ function addItem(scope, item) {
         const store = chatStore(true);
         if (!store) { toastr.warning('ยังไม่ได้เปิดแชท'); return false; }
         store.items.push(item);
+    } else if (scope === 'bot') {
+        const arr = botStore(true);
+        if (!arr) { toastr.warning('ยังไม่ได้เลือกบอท'); return false; }
+        arr.push(item);
     } else {
         settings().global.push(item);
     }
@@ -399,20 +443,23 @@ function removeItem(scope, id) {
     const i = arr.findIndex(x => x.id === id);
     if (i < 0) return;
     arr.splice(i, 1);
+    if (scope === 'bot' && arr.length === 0) pruneBotStore();
     save(scope);
     applyInjection();
 }
 
-function moveItem(scope, id) {
-    const target = scope === 'global' ? 'chat' : 'global';
+function moveItem(scope, id, target) {
+    if (!target || target === scope) return;
     if (target === 'chat' && !hasChat()) { toastr.warning('ยังไม่ได้เปิดแชท'); return; }
+    if (target === 'bot' && !hasBot()) { toastr.warning('ยังไม่ได้เลือกบอท'); return; }
     const arr = list(scope);
     const i = arr.findIndex(x => x.id === id);
     if (i < 0) return;
     const [it] = arr.splice(i, 1);
+    if (scope === 'bot' && arr.length === 0) pruneBotStore();
     save(scope);
     addItem(target, it);
-    toastr.success(target === 'chat' ? 'ย้ายไป "แชทนี้" แล้ว' : 'ย้ายไป "ทุกแชท" แล้ว', '', { timeOut: 1800 });
+    toastr.success(`ย้ายไป "${SCOPE_LABEL[target]}" แล้ว`, '', { timeOut: 1800 });
 }
 
 // ───────────────────────── UI helpers ─────────────────────────
@@ -421,7 +468,7 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 const icon = (name, extra = '') => `<i class="fa-solid ${name} ${extra}" aria-hidden="true"></i>`;
 
 const ui = {
-    tab: 'global', // global | chat | notes | lib | settings
+    tab: 'global', // global | bot | chat | notes | lib | settings
     cat: 'all',
     noteFolder: 'all', // all | NO_FOLDER | folder id
     query: '',
@@ -552,6 +599,7 @@ function formSheet(title, iconName, body, foot) {
 
 const NAV = [
     ['global', 'fa-earth-asia', 'ทุกแชท'],
+    ['bot', 'fa-robot', 'บอทนี้'],
     ['chat', 'fa-comment-dots', 'แชทนี้'],
     ['notes', 'fa-feather-pointed', 'สมุดจด'],
     ['lib', 'fa-book-bookmark', 'คลัง'],
@@ -650,7 +698,7 @@ function buildOverlay() {
     });
     $root.on('click', '[data-act="new"]', () => {
         if (ui.tab === 'lib') openEditor({ mode: 'lib', id: null });
-        else openEditor({ mode: 'item', scope: ui.tab === 'chat' ? 'chat' : 'global', id: null });
+        else openEditor({ mode: 'item', scope: (ui.tab === 'chat' || ui.tab === 'bot') ? ui.tab : 'global', id: null });
     });
     $root.on('click', '[data-act="all-off"]', () => {
         const scopes = [ui.tab];
@@ -680,19 +728,27 @@ function buildOverlay() {
         const scope = String($c.data('scope')), id = String($c.data('id'));
         const it = list(scope).find(x => x.id === id);
         if (!it) return;
+        const bot = currentBot();
+        const moveItems = SCOPES.filter(sc => sc !== scope).map(target => ({
+            value: 'move:' + target,
+            label: `ย้ายไป ${SCOPE_LABEL[target]}`,
+            icon: SCOPE_ICON[target],
+            disabled: (target === 'chat' && !hasChat()) || (target === 'bot' && !bot),
+            hint: target === 'bot' && bot ? bot.name : '',
+        }));
         const choice = await actionSheet({
             title: it.title || '(ไม่มีชื่อ)',
-            sub: scope === 'global' ? 'อยู่ใน ทุกแชท' : 'อยู่ใน แชทนี้',
+            sub: scope === 'bot' && bot ? `อยู่ใน บอทนี้ (${bot.name})` : `อยู่ใน ${SCOPE_LABEL[scope]}`,
             items: [
                 { value: 'edit', label: 'แก้ไข', icon: 'fa-pen' },
-                { value: 'move', label: scope === 'global' ? 'ย้ายไป แชทนี้' : 'ย้ายไป ทุกแชท', icon: scope === 'global' ? 'fa-comment-dots' : 'fa-earth-asia', disabled: scope === 'global' && !hasChat() },
+                ...moveItems,
                 { value: 'lib', label: 'บันทึกเป็นแม่แบบในคลัง', icon: 'fa-book-bookmark', hint: 'ไว้ใช้กับแชทอื่น' },
                 '-',
                 { value: 'delete', label: 'ลบ', icon: 'fa-trash-can', danger: true },
             ],
         });
         if (choice === 'edit') openEditor({ mode: 'item', scope, id });
-        else if (choice === 'move') { moveItem(scope, id); render(); }
+        else if (choice?.startsWith('move:')) { moveItem(scope, id, choice.slice(5)); render(); }
         else if (choice === 'lib') {
             const s = settings();
             const libId = uid();
@@ -719,7 +775,7 @@ function buildOverlay() {
         const entry = libEntries().find(x => x.key === key);
         if (!entry) return;
         const existing = list(scope).find(x => x.src === key);
-        const where = scope === 'chat' ? 'แชทนี้' : 'ทุกแชท';
+        const where = SCOPE_LABEL[scope] || 'ทุกแชท';
         if (existing) {
             const on = !existing.enabled;
             setEnabled(scope, existing.id, on);
@@ -941,7 +997,7 @@ async function runDiagnostics() {
     add('viewport', `${innerWidth}x${innerHeight} · vv ${vv ? `${Math.round(vv.width)}x${Math.round(vv.height)} @${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)} scale ${vv.scale}` : '-'} · dpr ${devicePixelRatio}`);
     add('scroll', `window ${scrollX},${scrollY} · html ${document.documentElement.scrollTop} · body ${document.body.scrollTop}`);
     const s = settings();
-    add('settings', `enabled=${s.enabled} lastTab=${s.lastTab} launcher=${s.launcher} scheme=${s.scheme} items=${s.global?.length}`);
+    add('settings', `enabled=${s.enabled} lastTab=${s.lastTab} launcher=${s.launcher} scheme=${s.scheme} items=${s.global?.length} bots=${countBotItems(s.bots).botCount}`);
     add('jquery', `${$.fn?.jquery} sortable=${typeof $.fn.sortable}`);
 
     const before = diagLog.length;
@@ -988,7 +1044,7 @@ function openOverlay(tab = null) {
         }
         openedAt = Date.now();
         const want = tab || settings().lastTab || 'global';
-        ui.tab = ['global', 'chat', 'notes', 'lib', 'settings'].includes(want) ? want : 'global';
+        ui.tab = ['global', 'bot', 'chat', 'notes', 'lib', 'settings'].includes(want) ? want : 'global';
         ui.query = '';
         $root.find('[data-ref="search"]').val('');
         $root.find('.ayc-layer').remove();
@@ -1036,13 +1092,13 @@ function render(animate = false) {
     });
     $root.find('[data-act="master"]').prop('checked', s.enabled);
     $root.find('.ayc-shell').toggleClass('ayc-off', !s.enabled);
-    const listTab = ui.tab === 'global' || ui.tab === 'chat';
+    const listTab = SCOPES.includes(ui.tab);
     const notesTab = ui.tab === 'notes';
     const notesChat = notesTab && hasChat();
     $root.find('[data-ref="toolbar"]').toggle(ui.tab !== 'settings' && (!notesTab || notesChat));
     $root.find('[data-act="all-off"]').toggle(listTab && list(ui.tab).some(x => x.enabled));
     $root.find('[data-act="folder-add"]').toggle(notesChat && !noteLock() && foldersOf().length < MAX_FOLDERS);
-    $root.find('[data-act="new"]').toggle(ui.tab !== 'settings' && !notesTab && !(ui.tab === 'chat' && !hasChat()))
+    $root.find('[data-act="new"]').toggle(ui.tab !== 'settings' && !notesTab && !(ui.tab === 'chat' && !hasChat()) && !(ui.tab === 'bot' && !hasBot()))
         .attr('title', ui.tab === 'lib' ? 'สร้างแม่แบบ' : 'เพิ่มคำสั่ง');
     $root.find('[data-ref="search"]').attr('placeholder', ui.tab === 'lib' ? 'ค้นหาในคลัง…' : notesTab ? 'ค้นหาสมุดจด…' : 'ค้นหาคำสั่ง…');
     renderStatus();
@@ -1059,10 +1115,14 @@ function render(animate = false) {
 
 function renderStatus() {
     const s = settings();
-    const g = list('global'), c = list('chat');
-    const gOn = g.filter(x => x.enabled).length, cOn = c.filter(x => x.enabled).length;
+    const g = list('global'), b = list('bot'), c = list('chat');
+    const gOn = g.filter(x => x.enabled).length;
+    const bOn = b.filter(x => x.enabled).length;
+    const cOn = c.filter(x => x.enabled).length;
+    const totalOn = gOn + bOn + cOn;
     const badge = (n) => n ? String(n) : '';
     $root.find('[data-ref="cnt-global"]').text(badge(gOn));
+    $root.find('[data-ref="cnt-bot"]').text(badge(bOn));
     $root.find('[data-ref="cnt-chat"]').text(badge(cOn));
     const nLive = s.enabled ? liveBooks().length : 0;
     $root.find('[data-ref="cnt-notes"]').text(nLive > 1 ? String(nLive) : nLive ? '✓' : '');
@@ -1075,9 +1135,9 @@ function renderStatus() {
         : bossOn ? 'Last Boss (หลัง PHI)'
             : whereText(s);
     const txt = !s.enabled ? 'ปิดอยู่ · ไม่มีอะไรถูกส่งให้โมเดล'
-        : (gOn + cOn) ? `กำลังสั่ง ${gOn + cOn} ข้อ · ${where}${note ? ` · ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}` : ''}`
+        : totalOn ? `กำลังสั่ง ${totalOn} ข้อ · ${where}${note ? ` · ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}` : ''}`
             : note ? `ส่งสมุดจด${nLive > 1 ? ` ${nLive} เล่ม` : ''}อยู่ · ยังไม่ได้เปิดคำสั่งไหน` : 'ยังไม่ได้เปิดคำสั่งไหน';
-    $root.find('[data-ref="status"]').html(`<span class="ayc-dot ${s.enabled && (gOn + cOn || note) ? 'ayc-dot-on' : ''}"></span><span>${esc(txt)}</span>`);
+    $root.find('[data-ref="status"]').html(`<span class="ayc-dot ${s.enabled && (totalOn || note) ? 'ayc-dot-on' : ''}"></span><span>${esc(txt)}</span>`);
 }
 
 function renderChips() {
@@ -1132,24 +1192,33 @@ function renderBody(animate = false) {
         catch (err) { reportError('ส่วนแต่งปุ่มลอยพัง', err); }
         $body.find('[data-ref="look-details"]').on('toggle', function () { ui.lookOpen = this.open; });
     }
-    if (ui.tab === 'global' || ui.tab === 'chat') makeSortable($body, ui.tab);
+    if (SCOPES.includes(ui.tab)) makeSortable($body, ui.tab);
 }
 
 function viewList(scope) {
     if (scope === 'chat' && !hasChat()) {
         return emptyState('fa-comment-slash', 'ยังไม่ได้เปิดแชท', 'เปิดแชทก่อน แล้วคำสั่งในแท็บนี้จะผูกกับแชทนั้นแชทเดียว');
     }
+    if (scope === 'bot' && !hasBot()) {
+        return emptyState('fa-robot', 'ยังไม่ได้เลือกบอท', 'เปิดบอทหรือแชทก่อน แล้วคำสั่งในแท็บนี้จะติดตัวบอทนั้นไปทุกแชทและทุกรูท');
+    }
+    const bot = scope === 'bot' ? currentBot() : null;
     const arr = list(scope);
     if (!arr.length) {
+        if (scope === 'bot') {
+            return emptyState('fa-robot', `บอท “${bot.name}” ยังไม่มีคำสั่งเฉพาะ`, 'คำสั่งที่ใส่ไว้ตรงนี้จะติดตัวบอทนี้ไปทุกแชทและทุกรูทใหม่ เหมาะกับกิมมิคเสียง สไตล์พูด หรือกฎประจำตัวละคร', true);
+        }
         return scope === 'chat'
-            ? emptyState('fa-feather', 'แชทนี้ยังไม่มีคำสั่งเฉพาะ', 'ใช้สำหรับคำสั่งที่อยากให้มีแค่ในเรื่องนี้ เช่น ทิศทางเนื้อเรื่อง หรือกฎของโลกในบอทนี้', true)
+            ? emptyState('fa-feather', 'แชทนี้ยังไม่มีคำสั่งเฉพาะ', 'ใช้สำหรับคำสั่งที่อยากให้มีแค่ในเรื่องนี้ เช่น ทิศทางเนื้อเรื่อง หรือกฎของฉากในแชทนี้', true)
             : emptyState('fa-scroll', 'ลิสต์ว่าง', 'เลือกคำสั่งสำเร็จรูปจากคลัง หรือกดปุ่ม + เพื่อเขียนเอง', true);
     }
     const shown = arr.filter(matches);
     if (!shown.length) return emptyState('fa-magnifying-glass', 'ไม่พบคำสั่งที่ค้นหา', '');
     const on = arr.filter(x => x.enabled).length;
-    const head = `<h3 class="ayc-h">${icon(scope === 'global' ? 'fa-earth-asia' : 'fa-comment-dots')} ${scope === 'global' ? 'ใช้กับทุกแชท' : 'เฉพาะแชทนี้'}
-      <small>เปิด ${on} จาก ${arr.length}${!ui.query && arr.length > 1 ? ' · ลาก ⠿ เพื่อเรียง' : ''}</small></h3>`;
+    const headTitle = scope === 'global' ? 'ใช้กับทุกแชท' : scope === 'bot' ? 'เฉพาะบอทนี้' : 'เฉพาะแชทนี้';
+    const subPrefix = bot ? `${esc(bot.name)} · ` : '';
+    const head = `<h3 class="ayc-h">${icon(SCOPE_ICON[scope])} ${headTitle}
+      <small>${subPrefix}เปิด ${on} จาก ${arr.length}${!ui.query && arr.length > 1 ? ' · ลาก ⠿ เพื่อเรียง' : ''}</small></h3>`;
     return head + `<div class="ayc-list" data-ref="sortable">${shown.map(it => itemCard(scope, it)).join('')}</div>`;
 }
 
@@ -1664,8 +1733,10 @@ function itemCard(scope, it) {
 function viewLibrary() {
     const entries = libEntries().filter(e => (ui.cat === 'all' || e.cat === ui.cat) && matches(e));
     if (!entries.length) return emptyState('fa-magnifying-glass', 'ไม่พบแม่แบบ', '');
+    const botOk = hasBot();
     const chatOk = hasChat();
     const gSrc = new Map(list('global').map(x => [x.src, x]));
+    const bSrc = new Map(list('bot').map(x => [x.src, x]));
     const cSrc = new Map(list('chat').map(x => [x.src, x]));
 
     const groups = [];
@@ -1679,7 +1750,7 @@ function viewLibrary() {
     }
 
     const addBtn = (scope, inList, disabled) => {
-        const label = scope === 'global' ? 'ทุกแชท' : 'แชทนี้';
+        const label = SCOPE_LABEL[scope];
         if (!inList) {
             return `<button class="ayc-add" data-add="${scope}" ${disabled ? 'disabled' : ''} title="เพิ่มเข้า ${label} และเปิดทันที">${icon('fa-plus')}${label}</button>`;
         }
@@ -1692,7 +1763,7 @@ function viewLibrary() {
         const c = catLabel(g.id);
         const head = `<h3 class="ayc-h">${icon(c.icon)} ${esc(c.label)} <small>${g.items.length}</small></h3>`;
         const cards = g.items.map(e => `
-<div class="ayc-lib ${ui.expanded.has(e.key) ? 'ayc-expanded' : ''} ${gSrc.get(e.key)?.enabled || cSrc.get(e.key)?.enabled ? 'ayc-on' : ''}" data-key="${esc(e.key)}">
+<div class="ayc-lib ${ui.expanded.has(e.key) ? 'ayc-expanded' : ''} ${gSrc.get(e.key)?.enabled || bSrc.get(e.key)?.enabled || cSrc.get(e.key)?.enabled ? 'ayc-on' : ''}" data-key="${esc(e.key)}">
   <div class="ayc-lib-main" data-act="expand">
     <div class="ayc-card-top"><span class="ayc-card-title">${esc(e.title)}</span>${tagsHtml(e)}</div>
     ${e.desc ? `<div class="ayc-lib-desc">${esc(e.desc)}</div>` : ''}
@@ -1700,6 +1771,7 @@ function viewLibrary() {
   </div>
   <div class="ayc-lib-actions">
     ${addBtn('global', gSrc.get(e.key), false)}
+    ${addBtn('bot', bSrc.get(e.key), !botOk)}
     ${addBtn('chat', cSrc.get(e.key), !chatOk)}
     ${e.mine ? `<button class="ayc-icon ayc-more" data-act="lib-more" title="ตัวเลือก" aria-label="ตัวเลือก">${icon('fa-ellipsis-vertical')}</button>` : ''}
   </div>
@@ -1814,7 +1886,7 @@ function viewSettings() {
     <button class="ayc-btn" data-act="export">${icon('fa-file-export')} ส่งออก</button>
     <button class="ayc-btn" data-act="import">${icon('fa-file-import')} นำเข้า</button>
   </div>
-  <div class="ayc-hint">เลือกได้ว่าจะเอาอะไรไปบ้าง: ลิสต์ทุกแชท · คลังของฉัน · คำสั่งเฉพาะแชทนี้ · สมุดจดของแชทนี้ (ทุกเล่ม) ได้ไฟล์ JSON ไฟล์เดียว ไปกดนำเข้าในเครื่องใหม่ได้เลย ไม่ต้องสร้างใหม่ · นำเข้าแบบเพิ่มต่อ ไม่ลบของเดิม ของที่ซ้ำถูกข้าม · คำสั่งแชทนี้และสมุดจดลงแชทที่เปิดอยู่ตอนนำเข้า</div>
+  <div class="ayc-hint">เลือกได้ว่าจะเอาอะไรไปบ้าง: ลิสต์ทุกแชท · คำสั่งเฉพาะบอท · คลังของฉัน · คำสั่งเฉพาะแชทนี้ · สมุดจดของแชทนี้ (ทุกเล่ม) ได้ไฟล์ JSON ไฟล์เดียว ไปกดนำเข้าในเครื่องใหม่ได้เลย ไม่ต้องสร้างใหม่ · นำเข้าแบบเพิ่มต่อ ไม่ลบของเดิม ของที่ซ้ำถูกข้าม · คำสั่งแชทนี้และสมุดจดลงแชทที่เปิดอยู่ตอนนำเข้า</div>
 </div>
 
 <h3 class="ayc-h">${icon('fa-code-branch')} เวอร์ชัน</h3>
@@ -1911,10 +1983,13 @@ function openEditor(target) {
     const isNew = !target.id;
     const isLib = target.mode === 'lib';
     const title = isLib ? (isNew ? 'สร้างแม่แบบในคลัง' : 'แก้แม่แบบ') : (isNew ? 'เพิ่มคำสั่ง' : 'แก้คำสั่ง');
-    const groups = [...new Set([...list('global'), ...list('chat'), ...s.myLibrary, ...STARTERS].map(x => x.group).filter(Boolean))];
+    const groups = [...new Set([...list('global'), ...list('bot'), ...list('chat'), ...s.myLibrary, ...STARTERS].map(x => x.group).filter(Boolean))];
+    const bot = currentBot();
+    const botOk = !!bot;
     const chatOk = hasChat();
     const isBoss = !!data.lastBoss;
     const bossRole = normBossRole(data.bossRole);
+    let pickedScope = scope === 'chat' && chatOk ? 'chat' : scope === 'bot' && botOk ? 'bot' : 'global';
 
     const body = `
 <label class="ayc-label">ชื่อ <small>ไว้ดูเอง ไม่ถูกส่งให้โมเดล</small></label>
@@ -1922,10 +1997,11 @@ function openEditor(target) {
 <label class="ayc-label">คำสั่ง <small>ข้อความที่ส่งให้โมเดล · ใช้ {{char}} {{user}} ได้</small></label>
 <textarea class="ayc-input ayc-mono-input" data-f="text" rows="5" placeholder="Never write {{user}}'s actions…">${esc(data.text)}</textarea>
 ${!isLib && isNew ? `
-<label class="ayc-label">เก็บไว้ที่</label>
-<div class="ayc-seg ayc-seg2" data-ref="scope-seg">
-  <button type="button" class="ayc-segbtn ${scope !== 'chat' ? 'ayc-on' : ''}" data-scope-pick="global">${icon('fa-earth-asia')} ทุกแชท</button>
-  <button type="button" class="ayc-segbtn ${scope === 'chat' && chatOk ? 'ayc-on' : ''}" data-scope-pick="chat" ${chatOk ? '' : 'disabled'}>${icon('fa-comment-dots')} แชทนี้</button>
+<label class="ayc-label">เก็บไว้ที่${bot ? ` <small>บอทนี้: ${esc(bot.name)}</small>` : ''}</label>
+<div class="ayc-seg ayc-seg3" data-ref="scope-seg">
+  <button type="button" class="ayc-segbtn ${pickedScope === 'global' ? 'ayc-on' : ''}" data-scope-pick="global">${icon('fa-earth-asia')} ทุกแชท</button>
+  <button type="button" class="ayc-segbtn ${pickedScope === 'bot' ? 'ayc-on' : ''}" data-scope-pick="bot" ${botOk ? '' : 'disabled'}>${icon('fa-robot')} บอทนี้</button>
+  <button type="button" class="ayc-segbtn ${pickedScope === 'chat' ? 'ayc-on' : ''}" data-scope-pick="chat" ${chatOk ? '' : 'disabled'}>${icon('fa-comment-dots')} แชทนี้</button>
 </div>` : ''}
 <div class="ayc-card-plain ayc-mt">
   <div class="ayc-setrow">
@@ -1957,7 +2033,6 @@ ${!isLib && isNew ? `
 <button class="ayc-btn ayc-primary" data-act="editor-save">${icon('fa-check')} บันทึก</button>`;
 
     const { $l, close } = formSheet(title, isLib ? 'fa-book-bookmark' : 'fa-pen-to-square', body, foot);
-    let pickedScope = scope === 'chat' && chatOk ? 'chat' : 'global';
     let pickedBossRole = bossRole;
     $l.on('click', '[data-scope-pick]', function () {
         if (this.disabled) return;
@@ -2066,12 +2141,13 @@ ${sections.length ? blocks : emptyState('fa-moon', s.enabled ? 'ยังไม�
 
 // ───────────────────────── export / import ─────────────────────────
 //
-// ไฟล์สำรองเลือกได้ว่าจะเอาอะไรไปบ้าง: ลิสต์ทุกแชท คลังของฉัน คำสั่งเฉพาะแชทนี้ สมุดจดของแชทนี้
+// ไฟล์สำรองเลือกได้ว่าจะเอาอะไรไปบ้าง: ลิสต์ทุกแชท คำสั่งเฉพาะบอท คลังของฉัน คำสั่งเฉพาะแชทนี้ สมุดจดของแชทนี้
 // ย้ายเครื่องแล้วนำเข้าได้เลยไม่ต้องสร้างใหม่ · นำเข้าแบบเพิ่มต่อ ไม่ลบของเดิม ข้ามรายการที่ซ้ำ (ชื่อ + ข้อความตรงกัน)
-// คำสั่งแชทนี้และสมุดจดลงแชทที่เปิดอยู่ตอนนำเข้า (version 1 มีแค่ global + myLibrary ยังนำเข้าได้)
+// คำสั่งแชทนี้และสมุดจดลงแชทที่เปิดอยู่ตอนนำเข้า (version 1–2 ไม่มี bots ยังนำเข้าได้ปกติ)
 
 const PARTS = [
     ['global', 'fa-earth-asia', 'ลิสต์ทุกแชท', 'คำสั่ง'],
+    ['bots', 'fa-robot', 'คำสั่งเฉพาะบอท', 'คำสั่ง'],
     ['myLibrary', 'fa-book-bookmark', 'คลังของฉัน', 'แม่แบบ'],
     ['chat', 'fa-comment-dots', 'คำสั่งเฉพาะแชทนี้', 'คำสั่ง'],
     ['books', 'fa-feather-pointed', 'สมุดจดของแชทนี้', 'เล่ม'],
@@ -2130,18 +2206,21 @@ async function exportData(pre = null) {
     const chatOk = hasChat();
     const books = chatOk ? booksOf().filter(bookHasContent) : [];
     const folders = chatOk ? foldersOf() : [];
-    const counts = { global: s.global.length, myLibrary: s.myLibrary.length, chat: chatOk ? list('chat').length : 0, books: books.length || folders.length };
+    const botStats = countBotItems(s.bots);
+    const counts = { global: s.global.length, bots: botStats.itemCount, myLibrary: s.myLibrary.length, chat: chatOk ? list('chat').length : 0, books: books.length || folders.length };
+    const botsSub = botStats.itemCount ? `${botStats.itemCount} คำสั่ง · ${botStats.botCount} บอท` : '';
     const bookSub = [books.length ? `${books.length} เล่ม` : '', folders.length ? `${folders.length} โฟลเดอร์` : ''].filter(Boolean).join(' · ');
     const who = chatOk ? currentWho() : null;
     const picked = await partsSheet({
         title: 'ส่งออก', iconName: 'fa-file-export', ok: 'ส่งออก', counts,
-        countText: { books: bookSub }, pre,
+        countText: { bots: botsSub, books: bookSub }, pre,
         reason: k => (CHAT_PARTS.has(k) && !chatOk ? 'ยังไม่ได้เปิดแชท' : !counts[k] ? 'ว่าง' : ''),
-        hint: `ได้ไฟล์ JSON ไฟล์เดียว ย้ายไปเครื่องอื่นแล้วกด <b>นำเข้า</b> ได้เลย · คำสั่งแชทนี้และสมุดจด (พร้อมโฟลเดอร์) เอามาจากแชทที่เปิดอยู่${who?.name ? ` (${esc(who.name)})` : ''} ตอนนำเข้าจะลงแชทที่เปิดอยู่ในเครื่องนั้น · สมุดจดของแชทอื่นให้เปิดแชทนั้นแล้วส่งออกอีกไฟล์`,
+        hint: `ได้ไฟล์ JSON ไฟล์เดียว ย้ายไปเครื่องอื่นแล้วกด <b>นำเข้า</b> ได้เลย · คำสั่งเฉพาะบอทรวมทุกบอทที่ตั้งไว้ให้ครบ · คำสั่งแชทนี้และสมุดจด (พร้อมโฟลเดอร์) เอามาจากแชทที่เปิดอยู่${who?.name ? ` (${esc(who.name)})` : ''} ตอนนำเข้าจะลงแชทที่เปิดอยู่ในเครื่องนั้น`,
     });
     if (!picked) return;
-    const data = { format: 'as-you-command', version: 2, exported: new Date().toISOString() };
+    const data = { format: 'as-you-command', version: 3, exported: new Date().toISOString() };
     if (picked.has('global')) data.global = s.global;
+    if (picked.has('bots')) data.bots = cleanBotsExport(s.bots);
     if (picked.has('myLibrary')) data.myLibrary = s.myLibrary;
     if (picked.has('chat')) data.chat = list('chat');
     if (picked.has('books')) {
@@ -2189,13 +2268,17 @@ async function importData(file) {
     }
     const clean = (arr) => (Array.isArray(arr) ? arr : []).filter(x => x && typeof x.text === 'string' && x.text.trim());
     const inFolders = Array.isArray(data.folders) ? data.folders.filter(f => normalizeFolderName(typeof f === 'string' ? f : f?.name)) : [];
+    const inBots = cleanBotsExport(data.bots);
+    const botStats = countBotItems(inBots);
     const got = {
         global: clean(data.global),
+        bots: inBots,
         myLibrary: clean(data.myLibrary),
         chat: clean(data.chat),
         books: (Array.isArray(data.books) ? data.books : []).filter(b => b && typeof b.text === 'string' && bookHasContent(b)),
     };
-    const counts = Object.fromEntries(PARTS.map(([k]) => [k, k === 'books' ? (got.books.length || inFolders.length) : got[k].length]));
+    const counts = Object.fromEntries(PARTS.map(([k]) => [k, k === 'books' ? (got.books.length || inFolders.length) : k === 'bots' ? botStats.itemCount : got[k].length]));
+    const botsSub = botStats.itemCount ? `${botStats.itemCount} คำสั่ง · ${botStats.botCount} บอท` : '';
     const bookSub = [got.books.length ? `${got.books.length} เล่ม` : '', inFolders.length ? `${inFolders.length} โฟลเดอร์` : ''].filter(Boolean).join(' · ');
     if (!Object.values(counts).some(Boolean)) { toastr.warning('ไฟล์นี้ไม่มีคำสั่งหรือสมุดจด'); return; }
     if (!$root || $root.hasClass('ayc-hidden')) openOverlay();
@@ -2207,7 +2290,7 @@ async function importData(file) {
     const hasChatParts = counts.chat || counts.books;
     const picked = await partsSheet({
         title: 'นำเข้า', iconName: 'fa-file-import', ok: 'นำเข้า', counts,
-        countText: { books: bookSub },
+        countText: { bots: botsSub, books: bookSub },
         reason: k => (!counts[k] ? 'ไม่มีในไฟล์'
             : CHAT_PARTS.has(k) && !chatOk ? 'เปิดแชทที่จะใส่ก่อน แล้วนำเข้าอีกครั้ง'
                 : k === 'books' && locked ? 'สมุดของแชทนี้ติดมาจากแชทอื่น เลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน' : ''),
@@ -2237,6 +2320,15 @@ async function importData(file) {
         const n = take(got.global, s.global, x => s.global.push(asItem(x)));
         if (n) done.push(`ทุกแชท ${n}`);
     }
+    if (picked.has('bots')) {
+        const plan = planBotsImport(got.bots, s.bots, { asItem });
+        for (const { botKey, items } of plan.entriesToAdd) {
+            if (!Array.isArray(s.bots[botKey])) s.bots[botKey] = [];
+            s.bots[botKey].push(...items);
+        }
+        dup += plan.skippedDup;
+        if (plan.addedItems) done.push(`เฉพาะบอท ${plan.addedItems}`);
+    }
     if (picked.has('myLibrary')) {
         const have = new Set(s.myLibrary.map(t => t.id));
         const n = take(got.myLibrary, s.myLibrary, x => {
@@ -2246,7 +2338,7 @@ async function importData(file) {
         });
         if (n) done.push(`คลัง ${n}`);
     }
-    if (picked.has('global') || picked.has('myLibrary')) ctx().saveSettingsDebounced();
+    if (picked.has('global') || picked.has('bots') || picked.has('myLibrary')) ctx().saveSettingsDebounced();
 
     let full = 0;
     if (chatOk && (picked.has('chat') || picked.has('books'))) {
@@ -2464,7 +2556,7 @@ function mountMenus() {
 
 function findItems(query, scope) {
     const q = String(query || '').trim().toLowerCase();
-    const scopes = scope === 'global' ? ['global'] : scope === 'chat' ? ['chat'] : ['global', 'chat'];
+    const scopes = resolveScopeFilter(scope);
     const hits = [];
     for (const sc of scopes) for (const it of list(sc)) {
         const t = String(it.title || '').toLowerCase();
@@ -2480,8 +2572,8 @@ function registerCommands() {
     if (!SlashCommandParser || !SlashCommand) return;
 
     const scopeArg = () => SlashCommandNamedArgument.fromProps({
-        name: 'scope', description: 'global | chat | all', typeList: [ARGUMENT_TYPE.STRING],
-        defaultValue: 'all', enumList: ['all', 'global', 'chat'],
+        name: 'scope', description: 'global | bot | chat | all', typeList: [ARGUMENT_TYPE.STRING],
+        defaultValue: 'all', enumList: ['all', 'global', 'bot', 'chat'],
     });
     const titleArg = () => SlashCommandArgument.fromProps({
         description: 'ชื่อคำสั่ง (ตรงทั้งหมด หรือบางส่วนที่ไม่ซ้ำ)', typeList: [ARGUMENT_TYPE.STRING], isRequired: true,
@@ -2611,18 +2703,18 @@ function registerCommands() {
         name: 'ayc-add',
         returns: 'id ของคำสั่งใหม่',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({ name: 'scope', description: 'global | chat', typeList: [ARGUMENT_TYPE.STRING], defaultValue: 'chat', enumList: ['chat', 'global'] }),
+            SlashCommandNamedArgument.fromProps({ name: 'scope', description: 'global | bot | chat', typeList: [ARGUMENT_TYPE.STRING], defaultValue: 'chat', enumList: ['chat', 'bot', 'global'] }),
             SlashCommandNamedArgument.fromProps({ name: 'title', description: 'ชื่อ (ไม่บังคับ)', typeList: [ARGUMENT_TYPE.STRING] }),
             SlashCommandNamedArgument.fromProps({ name: 'once', description: 'ใช้ครั้งเดียว', typeList: [ARGUMENT_TYPE.BOOLEAN], defaultValue: 'false', enumList: ['true', 'false'] }),
             SlashCommandNamedArgument.fromProps({ name: 'boss', description: 'Last Boss (ส่งท้ายสุดหลัง PHI เฉพาะข้อนี้)', typeList: [ARGUMENT_TYPE.BOOLEAN], defaultValue: 'false', enumList: ['true', 'false'] }),
             SlashCommandNamedArgument.fromProps({ name: 'role', description: 'role สำหรับ Last Boss (system | user)', typeList: [ARGUMENT_TYPE.STRING], enumList: ['system', 'user'] }),
         ],
         unnamedArgumentList: [SlashCommandArgument.fromProps({ description: 'ข้อความคำสั่ง', typeList: [ARGUMENT_TYPE.STRING], isRequired: true })],
-        helpString: 'เพิ่มคำสั่ง OOC แล้วเปิดทันที (ค่าเริ่มต้นเก็บในแชทนี้) เช่น <code>/ayc-add once=true ให้ฝนตกในฉากถัดไป</code> หรือ <code>/ayc-add boss=true role=user Stay in this moment</code>',
+        helpString: 'เพิ่มคำสั่ง OOC แล้วเปิดทันที (ค่าเริ่มต้นเก็บในแชทนี้) เช่น <code>/ayc-add scope=bot น้ำเสียงสุภาพ</code>, <code>/ayc-add once=true ให้ฝนตกในฉากถัดไป</code> หรือ <code>/ayc-add boss=true role=user Stay in this moment</code>',
         callback: (args, value) => {
             const text = String(value || '').trim();
             if (!text) return '';
-            const scope = args.scope === 'global' ? 'global' : 'chat';
+            const scope = args.scope === 'global' ? 'global' : args.scope === 'bot' ? 'bot' : 'chat';
             const title = String(args.title || '').trim() || text.slice(0, 40) + (text.length > 40 ? '…' : '');
             const lastBoss = String(args.boss) === 'true';
             const bossRole = lastBoss ? normBossRole(String(args.role || '').toLowerCase()) : null;
@@ -2636,9 +2728,9 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'ayc-clear',
         namedArgumentList: [scopeArg()],
-        helpString: 'ปิดทุกคำสั่ง OOC (scope=global|chat|all)',
+        helpString: 'ปิดทุกคำสั่ง OOC (scope=global|bot|chat|all)',
         callback: (args) => {
-            const scopes = args.scope === 'global' ? ['global'] : args.scope === 'chat' ? ['chat'] : ['global', 'chat'];
+            const scopes = resolveScopeFilter(args.scope);
             for (const sc of scopes) { list(sc).forEach(x => { x.enabled = false; }); save(sc); }
             applyInjection();
             refresh();

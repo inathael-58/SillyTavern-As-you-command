@@ -21,6 +21,12 @@ import {
     deleteFolderFromState,
     buildBooksExport,
     planBookImport,
+    SCOPES,
+    resolveBotIdentity,
+    resolveScopeFilter,
+    countBotItems,
+    cleanBotsExport,
+    planBotsImport,
 } from '../lib.js';
 
 const DEFAULT_TPL = '[OOC: Standing instructions.\n{{list}}]';
@@ -337,4 +343,93 @@ test('buildBooksExport and planBookImport round-trip folders, deduplicate, and h
     assert.equal(capPlan.booksToAdd.length, 1);
     assert.equal(capPlan.skippedFull, 1);
 });
+
+test('SCOPES orders global, bot, chat from broadest to most specific', () => {
+    assert.deepEqual(SCOPES, ['global', 'bot', 'chat']);
+    assert.deepEqual(resolveScopeFilter('global'), ['global']);
+    assert.deepEqual(resolveScopeFilter('bot'), ['bot']);
+    assert.deepEqual(resolveScopeFilter('chat'), ['chat']);
+    assert.deepEqual(resolveScopeFilter('all'), ['global', 'bot', 'chat']);
+    assert.deepEqual(resolveScopeFilter(''), ['global', 'bot', 'chat']);
+});
+
+test('resolveBotIdentity handles characters, groups, fallback name2, and no selection', () => {
+    assert.equal(resolveBotIdentity({}), null);
+    assert.equal(resolveBotIdentity({ characterId: undefined, characters: [], name2: 'Stale', hasChat: false }), null);
+
+    // Character selected by avatar (persists across new chats/routes for same bot)
+    assert.deepEqual(
+        resolveBotIdentity({
+            characterId: 0,
+            characters: [{ avatar: 'Remy.png', name: 'เรมี' }],
+            name2: 'เรมี',
+        }),
+        { key: 'c:Remy.png', name: 'เรมี', isGroup: false },
+    );
+
+    // Group chat selected
+    assert.deepEqual(
+        resolveBotIdentity({
+            groupId: 'grp-42',
+            groups: [{ id: 'grp-42', name: 'แก๊งนักสืบ' }],
+            characterId: 0,
+            characters: [{ avatar: 'Remy.png', name: 'เรมี' }],
+        }),
+        { key: 'g:grp-42', name: 'แก๊งนักสืบ', isGroup: true },
+    );
+
+    // Fallback to name2 when chat is open but character list entry missing
+    assert.deepEqual(
+        resolveBotIdentity({ name2: 'Vesper', hasChat: true }),
+        { key: 'c:Vesper', name: 'Vesper', isGroup: false },
+    );
+});
+
+test('countBotItems, cleanBotsExport, and planBotsImport handle per-bot backups cleanly', () => {
+    const bots = {
+        'c:Remy.png': [
+            { title: 'สำเนียงฝรั่งเศส', text: 'Subtle French cadence.', enabled: true },
+            { title: 'ว่าง', text: '   ', enabled: true },
+        ],
+        'c:Empty.png': [],
+        'g:grp-1': [
+            { title: 'โทนเรื่อง', text: 'Keep banter sharp.', enabled: false },
+        ],
+    };
+
+    assert.deepEqual(countBotItems(bots), { botCount: 2, itemCount: 2 });
+    assert.deepEqual(countBotItems(null), { botCount: 0, itemCount: 0 });
+
+    const cleaned = cleanBotsExport(bots);
+    assert.deepEqual(Object.keys(cleaned), ['c:Remy.png', 'g:grp-1']);
+    assert.equal(cleaned['c:Remy.png'].length, 1);
+
+    const existing = {
+        'c:Remy.png': [
+            { id: 'old1', title: 'สำเนียงฝรั่งเศส', text: 'Subtle French cadence.', enabled: false },
+        ],
+    };
+    const incoming = {
+        'c:Remy.png': [
+            { title: 'สำเนียงฝรั่งเศส', text: 'Subtle French cadence.', enabled: true },
+            { title: 'ไม่ใจอ่อน', text: 'Stay guarded.', enabled: true },
+        ],
+        'g:grp-1': [
+            { title: 'โทนเรื่อง', text: 'Keep banter sharp.', enabled: true },
+        ],
+    };
+
+    let seq = 0;
+    const plan = planBotsImport(incoming, existing, {
+        asItem: (x) => ({ id: `n${++seq}`, title: x.title, text: x.text, enabled: !!x.enabled }),
+    });
+    assert.equal(plan.skippedDup, 1);
+    assert.equal(plan.addedItems, 2);
+    assert.equal(plan.touchedBots, 2);
+    assert.deepEqual(plan.entriesToAdd, [
+        { botKey: 'c:Remy.png', items: [{ id: 'n1', title: 'ไม่ใจอ่อน', text: 'Stay guarded.', enabled: true }] },
+        { botKey: 'g:grp-1', items: [{ id: 'n2', title: 'โทนเรื่อง', text: 'Keep banter sharp.', enabled: true }] },
+    ]);
+});
+
 
