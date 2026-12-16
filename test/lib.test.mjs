@@ -10,6 +10,17 @@ import {
     buildTailMessages,
     findTailInsertIndex,
     injectIntoChat,
+    NO_FOLDER,
+    normalizeFolderName,
+    findFolderByName,
+    resolveBookFolderId,
+    groupBooksByFolder,
+    bookSiblingPosition,
+    moveBookInFolder,
+    moveFolder,
+    deleteFolderFromState,
+    buildBooksExport,
+    planBookImport,
 } from '../lib.js';
 
 const DEFAULT_TPL = '[OOC: Standing instructions.\n{{list}}]';
@@ -151,3 +162,179 @@ test('roleName maps numeric roles cleanly', () => {
     assert.equal(roleName(ROLE.ASSISTANT), 'assistant');
     assert.equal(roleName(99), 'system');
 });
+
+test('normalizeFolderName trims and caps length, findFolderByName matches case-insensitively', () => {
+    assert.equal(normalizeFolderName('  ตัวละคร  '), 'ตัวละคร');
+    assert.equal(normalizeFolderName('a'.repeat(60)).length, 40);
+    const folders = [{ id: 'f1', name: 'Arc 1' }, { id: 'f2', name: 'ตัวละคร' }];
+    assert.equal(findFolderByName(folders, '  arc 1 ')?.id, 'f1');
+    assert.equal(findFolderByName(folders, 'ตัวละคร')?.id, 'f2');
+    assert.equal(findFolderByName(folders, 'ไม่มี'), null);
+});
+
+test('groupBooksByFolder keeps flat group when no folders exist and filters by search', () => {
+    const books = [
+        { id: 'main', title: 'ข้อมูลหลัก', text: 'แพ้ถั่ว', on: true },
+        { id: 'b2', title: 'ไอเดีย', text: 'ไปเมืองหลวง', on: false },
+    ];
+    const all = groupBooksByFolder(books, [], { isLive: b => b.on });
+    assert.equal(all.groups.length, 1);
+    assert.equal(all.groups[0].books.length, 2);
+    assert.equal(all.groups[0].liveCount, 1);
+
+    const hit = groupBooksByFolder(books, [], { query: 'เมืองหลวง', isLive: b => b.on });
+    assert.equal(hit.matchedCount, 1);
+    assert.equal(hit.groups[0].books[0].id, 'b2');
+
+    const miss = groupBooksByFolder(books, [], { query: 'ไม่เจอ' });
+    assert.equal(miss.matchedCount, 0);
+    assert.equal(miss.groups.length, 0);
+});
+
+test('groupBooksByFolder groups by folder order, treats orphan folder IDs as uncategorized, and searches folder names', () => {
+    const folders = [
+        { id: 'f1', name: 'ตัวละคร' },
+        { id: 'f2', name: 'ไทม์ไลน์' },
+        { id: 'f3', name: 'ว่าง' },
+    ];
+    const books = [
+        { id: 'main', title: 'กฎหลัก', text: 'ห้ามลืม', on: true },
+        { id: 'b2', title: 'คุณชาย', text: 'แผลเป็นที่ข้อมือ', on: true, folder: 'f1' },
+        { id: 'b3', title: 'บทที่ 1', text: 'พบกันที่โรงเตี๊ยม', on: false, folder: 'f2' },
+        { id: 'b4', title: 'สมุดหลุด', text: 'เคยอยู่โฟลเดอร์ที่ถูกลบ', on: true, folder: 'deleted_id' },
+    ];
+
+    const res = groupBooksByFolder(books, folders, { isLive: b => b.on });
+    assert.deepEqual(res.groups.map(g => [g.id, g.books.map(b => b.id)]), [
+        ['f1', ['b2']],
+        ['f2', ['b3']],
+        ['f3', []],
+        [NO_FOLDER, ['main', 'b4']],
+    ]);
+    assert.equal(res.counts.byFolder.f1.live, 1);
+    assert.equal(res.counts.byFolder.f2.live, 0);
+    assert.equal(res.counts.uncategorized, 2);
+    assert.equal(res.counts.uncategorizedLive, 2);
+
+    // includeEmpty: false hides empty folders (used in floating window picker)
+    const compact = groupBooksByFolder(books, folders, { includeEmpty: false });
+    assert.deepEqual(compact.groups.map(g => g.id), ['f1', 'f2', NO_FOLDER]);
+
+    // Search matches folder name too and omits non-matching empty folders
+    const byFolderName = groupBooksByFolder(books, folders, { query: 'ไทม์ไลน์' });
+    assert.deepEqual(byFolderName.groups.map(g => g.id), ['f2']);
+    assert.equal(byFolderName.matchedCount, 1);
+
+    // Filter to specific folder or NO_FOLDER or invalid fallback
+    const onlyF1 = groupBooksByFolder(books, folders, { filter: 'f1' });
+    assert.deepEqual(onlyF1.groups.map(g => g.id), ['f1']);
+    const onlyUncat = groupBooksByFolder(books, folders, { filter: NO_FOLDER });
+    assert.deepEqual(onlyUncat.groups.map(g => g.id), [NO_FOLDER]);
+    assert.deepEqual(onlyUncat.groups[0].books.map(b => b.id), ['main', 'b4']);
+    const fallback = groupBooksByFolder(books, folders, { filter: 'nonexistent' });
+    assert.equal(fallback.activeFilter, 'all');
+});
+
+test('moveBookInFolder swaps only among siblings in the same folder', () => {
+    const folders = [{ id: 'f1', name: 'A' }, { id: 'f2', name: 'B' }];
+    const books = [
+        { id: 'a1', folder: 'f1' },
+        { id: 'b1', folder: 'f2' },
+        { id: 'a2', folder: 'f1' },
+        { id: 'u1', folder: '' },
+        { id: 'a3', folder: 'f1' },
+    ];
+    assert.deepEqual(bookSiblingPosition(books, 'a2', folders), { index: 1, count: 3 });
+    assert.equal(moveBookInFolder(books, 'a1', -1, folders), false);
+    assert.equal(moveBookInFolder(books, 'a2', -1, folders), true);
+    assert.deepEqual(books.map(b => b.id), ['a2', 'b1', 'a1', 'u1', 'a3']);
+    assert.equal(moveBookInFolder(books, 'a1', 1, folders), true);
+    assert.deepEqual(books.map(b => b.id), ['a2', 'b1', 'a3', 'u1', 'a1']);
+});
+
+test('moveFolder and deleteFolderFromState preserve books safely', () => {
+    const folders = [{ id: 'f1', name: 'หนึ่ง' }, { id: 'f2', name: 'สอง' }, { id: 'f3', name: 'สาม' }];
+    const books = [
+        { id: 'b1', folder: 'f2' },
+        { id: 'b2', folder: 'f1' },
+        { id: 'b3', folder: 'f2' },
+    ];
+    assert.equal(moveFolder(folders, 'f1', -1), false);
+    assert.equal(moveFolder(folders, 'f2', -1), true);
+    assert.deepEqual(folders.map(f => f.id), ['f2', 'f1', 'f3']);
+
+    const { removed, movedCount } = deleteFolderFromState(books, folders, 'f2');
+    assert.equal(removed?.name, 'สอง');
+    assert.equal(movedCount, 2);
+    assert.deepEqual(folders.map(f => f.id), ['f1', 'f3']);
+    assert.equal(books.length, 3);
+    assert.equal(resolveBookFolderId(books[0], folders), '');
+    assert.equal(resolveBookFolderId(books[1], folders), 'f1');
+    assert.equal(resolveBookFolderId(books[2], folders), '');
+});
+
+test('buildBooksExport and planBookImport round-trip folders, deduplicate, and handle legacy backups', () => {
+    const folders = [{ id: 'f1', name: 'ตัวละคร' }, { id: 'f2', name: 'ว่างไว้' }];
+    const books = [
+        { id: 'main', title: 'กฎหลัก', text: 'ข้อ 1', on: true },
+        { id: 'b2', title: 'คุณชาย', text: 'สูง 185', on: false, folder: 'f1' },
+    ];
+    const exported = buildBooksExport(books, folders);
+    assert.deepEqual(exported.folders, [{ name: 'ตัวละคร' }, { name: 'ว่างไว้' }]);
+    assert.deepEqual(exported.books, [
+        { title: 'กฎหลัก', text: 'ข้อ 1', on: true },
+        { title: 'คุณชาย', text: 'สูง 185', on: false, folder: 'ตัวละคร' },
+    ]);
+
+    let seq = 0;
+    const makeId = () => `id_${++seq}`;
+
+    // Import into an empty chat (single blank book gets replaced, first book becomes main)
+    const freshPlan = planBookImport(
+        exported.books,
+        exported.folders,
+        [{ id: 'main', title: '', text: '', on: true }],
+        [],
+        { makeId },
+    );
+    assert.equal(freshPlan.replaceBlank, true);
+    assert.equal(freshPlan.foldersToAdd.length, 2);
+    assert.equal(freshPlan.booksToAdd.length, 2);
+    assert.equal(freshPlan.booksToAdd[0].id, 'main');
+    assert.equal(freshPlan.booksToAdd[0].folder, undefined);
+    assert.equal(freshPlan.booksToAdd[1].folder, freshPlan.foldersToAdd[0].id);
+
+    // Import into a chat that already has one matching folder & one duplicate book
+    const mergePlan = planBookImport(
+        [
+            { title: 'คุณชาย', text: 'สูง 185', on: false, folder: 'ตัวละคร' },
+            { title: 'แม่ทัพ', text: 'ถือหอก', on: true, folder: 'ตัวละคร' },
+            { title: 'โน้ตเก่า', text: 'ไม่มีโฟลเดอร์', on: true },
+        ],
+        [{ name: 'ตัวละคร' }],
+        [{ id: 'main', title: 'คุณชาย', text: 'สูง 185', on: true, folder: 'existing_f' }],
+        [{ id: 'existing_f', name: 'ตัวละคร' }],
+        { makeId },
+    );
+    assert.equal(mergePlan.replaceBlank, false);
+    assert.equal(mergePlan.foldersToAdd.length, 0);
+    assert.equal(mergePlan.skippedDup, 1);
+    assert.equal(mergePlan.booksToAdd.length, 2);
+    assert.equal(mergePlan.booksToAdd[0].folder, 'existing_f');
+    assert.equal(mergePlan.booksToAdd[1].folder, undefined);
+
+    // Respects maxBooks cap
+    const capPlan = planBookImport(
+        [
+            { title: 'A', text: '1', on: true },
+            { title: 'B', text: '2', on: true },
+        ],
+        [],
+        [{ id: 'main', title: 'Exist', text: '0', on: true }],
+        [],
+        { maxBooks: 2, makeId },
+    );
+    assert.equal(capPlan.booksToAdd.length, 1);
+    assert.equal(capPlan.skippedFull, 1);
+});
+

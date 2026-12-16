@@ -12,11 +12,17 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 import { initNoteWin, renderNoteWin, openNoteWin, closeNoteWin, toggleNoteWin, isNoteWinOpen, forgetNoteWin, setNoteWinText } from './notewin.js';
 import { initLauncher, refreshLooks, renderLauncher, updateLauncherBadge, resetLauncherPos, resetLook, lookEditorHtml, mountLookEditor, LAUNCH_POS_DEFAULT } from './launcher.js';
-import { POS, ROLE, roleName, normBossRole, buildRegularPrompt, buildTailMessages, injectIntoChat } from './lib.js';
+import {
+    POS, ROLE, roleName, normBossRole, buildRegularPrompt, buildTailMessages, injectIntoChat,
+    NO_FOLDER, MAX_BOOKS, MAX_FOLDERS, FOLDER_NAME_MAX,
+    normalizeFolderName, findFolderByName, resolveBookFolderId, groupBooksByFolder,
+    bookSiblingPosition, moveBookInFolder, moveFolder, deleteFolderFromState,
+    buildBooksExport, planBookImport,
+} from './lib.js';
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.9.0'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.10.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
 const FILES = ['index.js', 'lib.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
@@ -38,6 +44,8 @@ const DEFAULTS = {
     noteTemplate: DEFAULT_NOTE_TEMPLATE,
     // หน้าต่างสมุดจดแบบลอย (จำแยกแต่ละเครื่อง): noteWins = { [id เล่ม]: { open, x, y, w, h, min } }
     // noteWinOpen / noteWin คือของรุ่นที่มีหน้าต่างเดียว notewin.js ย้ายเป็น noteWins.main ให้ครั้งแรก
+    collapsedFolders: [],
+    collapsedBooks: [],
     skipQuiet: true,
     onceNotice: true,
     scheme: 'theme', // theme | light | dark
@@ -136,10 +144,10 @@ function currentWho() {
     return { key: 'c:' + (ch?.avatar || c.name2 || ''), name: ch?.name || c.name2 || '' };
 }
 
-// สมุดจดหลายเล่มต่อแชท: chatStore().books = [{ id, title, text, on }] · เล่มแรกมี id "main"
+// สมุดจดหลายเล่มต่อแชท: chatStore().books = [{ id, title, text, on, folder? }] · เล่มแรกมี id "main"
+// โฟลเดอร์สมุดจดต่อแชท: chatStore().folders = [{ id, name }]
 // แชทเก่าที่มีสมุดช่องเดียว (note / noteOn) ถูกย้ายเป็นเล่ม "main" ตอนอ่าน ไม่มีอะไรหาย
 const MAIN_BOOK = 'main';
-const MAX_BOOKS = 20;
 
 /** สมุดทุกเล่มของแชทนี้ (อย่างน้อย 1 เล่ม: แชทที่ยังไม่เคยจดได้เล่มว่างที่ยังไม่ถูกบันทึก) */
 function booksOf(create = false) {
@@ -155,6 +163,50 @@ function booksOf(create = false) {
 }
 
 const bookOf = (id) => booksOf().find(b => b.id === id) ?? null;
+
+/** โฟลเดอร์สมุดจดของแชทนี้ */
+function foldersOf(create = false) {
+    const st = chatStore(create);
+    if (!st) return [];
+    if (!Array.isArray(st.folders)) {
+        if (!create) return [];
+        st.folders = [];
+    }
+    return st.folders;
+}
+
+const folderOf = (id) => foldersOf().find(f => f.id === id) ?? null;
+
+function folderOfBook(b) {
+    const fid = resolveBookFolderId(b, foldersOf());
+    return fid ? folderOf(fid) : null;
+}
+
+function isFolderCollapsed(fid) {
+    return Array.isArray(settings().collapsedFolders) && settings().collapsedFolders.includes(fid);
+}
+
+function setFolderCollapsed(fid, collapsed) {
+    const s = settings();
+    if (!Array.isArray(s.collapsedFolders)) s.collapsedFolders = [];
+    s.collapsedFolders = s.collapsedFolders.filter(x => x !== fid);
+    if (collapsed) s.collapsedFolders.push(fid);
+    if (s.collapsedFolders.length > 200) s.collapsedFolders.splice(0, s.collapsedFolders.length - 200);
+    ctx().saveSettingsDebounced();
+}
+
+function isBookCollapsed(id) {
+    return Array.isArray(settings().collapsedBooks) && settings().collapsedBooks.includes(id);
+}
+
+function setBookCollapsed(id, collapsed) {
+    const s = settings();
+    if (!Array.isArray(s.collapsedBooks)) s.collapsedBooks = [];
+    s.collapsedBooks = s.collapsedBooks.filter(x => x !== id);
+    if (collapsed) s.collapsedBooks.push(id);
+    if (s.collapsedBooks.length > 200) s.collapsedBooks.splice(0, s.collapsedBooks.length - 200);
+    ctx().saveSettingsDebounced();
+}
 
 /** ชื่อที่แสดง: ตั้งเองหรือ "สมุดจด" / "สมุดจด 2" ตามลำดับ */
 function bookTitle(b) {
@@ -369,8 +421,9 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 const icon = (name, extra = '') => `<i class="fa-solid ${name} ${extra}" aria-hidden="true"></i>`;
 
 const ui = {
-    tab: 'global', // global | chat | lib | settings
+    tab: 'global', // global | chat | notes | lib | settings
     cat: 'all',
+    noteFolder: 'all', // all | NO_FOLDER | folder id
     query: '',
     expanded: new Set(),
     lookOpen: false, // ส่วนแต่งปุ่มลอยในหน้า ตั้งค่า กางอยู่ไหม
@@ -460,6 +513,30 @@ function confirmBox({ title, text = '', ok = 'ตกลง', danger = false }) {
     });
 }
 
+/** กล่องกรอกข้อความในแผง (ไม่ใช้ window.prompt เพื่อให้ทำงานได้บน iOS / TauriTavern) คืนข้อความ หรือ null ถ้ายกเลิก */
+function promptBox({ title, text = '', value = '', placeholder = '', ok = 'บันทึก', maxlength = FOLDER_NAME_MAX }) {
+    return new Promise(resolve => {
+        const { $l, close } = openLayer(`
+<div class="ayc-dialog" role="dialog" aria-label="${esc(title)}">
+  <div class="ayc-dialog-title">${esc(title)}</div>
+  ${text ? `<div class="ayc-dialog-text">${esc(text)}</div>` : ''}
+  <input class="ayc-input" type="text" data-ref="prompt-input" value="${esc(value)}" placeholder="${esc(placeholder)}" maxlength="${Number(maxlength)}" enterkeyhint="done">
+  <div class="ayc-dialog-btns"><button class="ayc-btn" data-x>ยกเลิก</button><button class="ayc-btn ayc-primary" data-ok>${esc(ok)}</button></div>
+</div>`, 'dialog');
+        let done = false;
+        const inp = $l.find('[data-ref="prompt-input"]')[0];
+        const finish = v => { if (done) return; done = true; close(); resolve(v); };
+        const submit = () => finish(String(inp?.value ?? ''));
+        $l.off('click').on('click', '[data-x]', () => finish(null));
+        $l.on('click', '[data-ok]', submit);
+        $l.on('keydown', '[data-ref="prompt-input"]', e => {
+            if (e.key === 'Enter') { e.preventDefault(); submit(); }
+        });
+        $l.data('close', () => finish(null));
+        setTimeout(() => { if (inp instanceof HTMLInputElement) { inp.focus({ preventScroll: true }); inp.select(); } }, 30);
+    });
+}
+
 function formSheet(title, iconName, body, foot) {
     return openLayer(`
 <div class="ayc-sheet ayc-sheet-form" role="dialog" aria-label="${esc(title)}">
@@ -520,6 +597,7 @@ function buildOverlay() {
       <div class="ayc-toolrow">
         <div class="ayc-search">${icon('fa-magnifying-glass')}<input class="ayc-input" type="search" data-ref="search" placeholder="ค้นหาคำสั่ง…" autocomplete="off" enterkeyhint="search"></div>
         <button class="ayc-btn ayc-pillbtn" data-act="all-off" title="ปิดทุกคำสั่งในแท็บนี้">${icon('fa-power-off')}<span>ปิดหมด</span></button>
+        <button class="ayc-btn ayc-pillbtn" data-act="folder-add" title="สร้างโฟลเดอร์สมุดจด">${icon('fa-folder-plus')}<span>โฟลเดอร์</span></button>
       </div>
       <div class="ayc-chiprow" data-ref="chips"></div>
     </div>
@@ -544,6 +622,11 @@ function buildOverlay() {
     });
     $root.on('click', '[data-cat]', function () {
         ui.cat = String($(this).data('cat'));
+        renderChips();
+        renderBody();
+    });
+    $root.on('click', '[data-folder]', function () {
+        ui.noteFolder = String($(this).data('folder'));
         renderChips();
         renderBody();
     });
@@ -666,7 +749,7 @@ function buildOverlay() {
         }
     });
 
-    // ── notes (หลายเล่ม) ──
+    // ── notes (หลายเล่ม + โฟลเดอร์) ──
     const bookId = (el) => String($(el).closest('[data-book]').data('book') ?? '');
     $root.on('input', '[data-ref="note"]', function () {
         setNote(bookId(this), String(this.value), this.dataset.chat, 'panel');
@@ -686,11 +769,53 @@ function buildOverlay() {
         closeOverlay(); // หน้าต่างลอยอยู่ใต้แผง: ปิดแผงให้เห็นแชทกับหน้าต่าง
         openNoteWin(id);
     });
-    $root.on('click', '[data-act="note-add"]', () => {
-        const id = addBook();
+    $root.on('click', '[data-act="note-fold"]', function () {
+        const id = bookId(this);
+        if (!id) return;
+        setBookCollapsed(id, !isBookCollapsed(id));
+        renderBody();
+    });
+    $root.on('click', '[data-act="note-unfold"]', function () {
+        const id = bookId(this);
+        if (!id) return;
+        setBookCollapsed(id, false);
+        renderBody();
+        requestAnimationFrame(() => $root?.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus'));
+    });
+    $root.on('click', '[data-act="notes-fold-all"]', () => {
+        const ids = $root.find('[data-book]').map((_, el) => String($(el).data('book'))).get();
+        if (!ids.length) return;
+        const anyOpen = ids.some(id => !isBookCollapsed(id));
+        for (const id of ids) setBookCollapsed(id, anyOpen);
+        renderBody();
+    });
+    $root.on('click', '[data-act="note-add"]', function () {
+        const explicit = String(this.dataset.fid ?? '');
+        const folder = explicit || (folderOf(ui.noteFolder)?.id ?? '');
+        const id = addBook({ folder });
         if (!id) return;
         render();
         requestAnimationFrame(() => focusBookTitle(id)); // ตั้งชื่อก่อน จะได้หาเจอทีหลัง (Enter = ใช้ชื่อเดิม)
+    });
+    $root.on('click', '[data-act="folder-add"]', async () => {
+        await promptCreateFolder();
+    });
+    $root.on('click', '[data-act="folder-toggle"]', function () {
+        const fid = String(this.dataset.fid ?? '');
+        if (!fid || ui.query.trim() || ui.noteFolder !== 'all') return;
+        setFolderCollapsed(fid, !isFolderCollapsed(fid));
+        renderBody();
+    });
+    $root.on('click', '[data-act="folder-add-book"]', function () {
+        const fid = String(this.dataset.fid ?? '');
+        const id = addBook({ folder: fid });
+        if (!id) return;
+        render();
+        requestAnimationFrame(() => focusBookTitle(id));
+    });
+    $root.on('click', '[data-act="folder-more"]', async function () {
+        const fid = String(this.dataset.fid ?? '');
+        await openFolderMoreSheet(fid);
     });
     $root.on('click', '[data-act="note-more"]', async function () {
         const id = bookId(this);
@@ -698,25 +823,37 @@ function buildOverlay() {
         if (!b) return;
         const many = booksOf().length > 1;
         const locked = !!noteLock();
+        const curFolder = folderOfBook(b);
+        const sib = bookSiblingPosition(booksOf(), id, foldersOf());
         const choice = await actionSheet({
-            title: bookTitle(b), sub: 'สมุดจด',
+            title: bookTitle(b), sub: curFolder ? `สมุดจด · โฟลเดอร์ “${curFolder.name}”` : 'สมุดจด',
             items: [
+                ...(locked ? [] : [{ value: 'folder', label: 'ย้ายเข้าโฟลเดอร์…', icon: 'fa-folder-tree', hint: curFolder ? curFolder.name : 'ไม่มีโฟลเดอร์' }]),
                 ...(locked ? [] : [{ value: 'rename', label: 'เปลี่ยนชื่อ', icon: 'fa-pen' }]),
                 { value: 'copy', label: 'คัดลอกข้อความ', icon: 'fa-copy' },
                 ...(locked ? [] : [{ value: 'dup', label: 'ทำสำเนาเป็นเล่มใหม่', icon: 'fa-clone' }]),
-                ...(many && !locked ? [{ value: 'up', label: 'เลื่อนขึ้น', icon: 'fa-arrow-up' }, { value: 'down', label: 'เลื่อนลง', icon: 'fa-arrow-down' }] : []),
+                ...(sib.count > 1 && !locked ? [
+                    { value: 'up', label: 'เลื่อนขึ้น', icon: 'fa-arrow-up', disabled: sib.index <= 0 },
+                    { value: 'down', label: 'เลื่อนลง', icon: 'fa-arrow-down', disabled: sib.index >= sib.count - 1 },
+                ] : []),
                 '-',
                 ...(locked ? [] : [{ value: 'clear', label: 'ล้างข้อความ', icon: 'fa-eraser', danger: true }]),
                 ...(many && !locked ? [{ value: 'delete', label: 'ลบเล่มนี้', icon: 'fa-trash-can', danger: true }] : []),
             ],
         });
-        if (choice === 'rename') {
+        if (choice === 'folder') {
+            await openMoveToFolderSheet(id);
+        } else if (choice === 'rename') {
             focusBookTitle(id);
         } else if (choice === 'copy') {
             try { await navigator.clipboard.writeText(b.text); toastr.success('คัดลอกแล้ว', '', { timeOut: 1200 }); }
-            catch { $root.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus').trigger('select'); toastr.info('เลือกข้อความไว้แล้ว กดคัดลอกเองได้เลย'); }
+            catch {
+                if (isBookCollapsed(id)) { setBookCollapsed(id, false); renderBody(); }
+                $root.find(`[data-book="${id}"] [data-ref="note"]`).trigger('focus').trigger('select');
+                toastr.info('เลือกข้อความไว้แล้ว กดคัดลอกเองได้เลย');
+            }
         } else if (choice === 'dup') {
-            const nid = addBook({ title: `${bookTitle(b)} (สำเนา)`, text: b.text, on: false });
+            const nid = addBook({ title: `${bookTitle(b)} (สำเนา)`, text: b.text, on: false, folder: resolveBookFolderId(b, foldersOf()) });
             if (nid) toastr.success('ทำสำเนาแล้ว เล่มใหม่ยังปิดการส่งไว้', '', { timeOut: 1800 });
             render();
         } else if (choice === 'up' || choice === 'down') {
@@ -743,8 +880,13 @@ function buildOverlay() {
 }
 
 function goTab(tab) {
+    const switchingNotes = (ui.tab === 'notes') !== (tab === 'notes');
     ui.tab = tab;
     ui.cat = 'all';
+    if (switchingNotes && ui.query) {
+        ui.query = '';
+        $root?.find('[data-ref="search"]').val('');
+    }
     settings().lastTab = tab;
     ctx().saveSettingsDebounced();
     $root.find('.ayc-body').scrollTop(0);
@@ -895,16 +1037,19 @@ function render(animate = false) {
     $root.find('[data-act="master"]').prop('checked', s.enabled);
     $root.find('.ayc-shell').toggleClass('ayc-off', !s.enabled);
     const listTab = ui.tab === 'global' || ui.tab === 'chat';
-    $root.find('[data-ref="toolbar"]').toggle(ui.tab !== 'settings' && ui.tab !== 'notes');
+    const notesTab = ui.tab === 'notes';
+    const notesChat = notesTab && hasChat();
+    $root.find('[data-ref="toolbar"]').toggle(ui.tab !== 'settings' && (!notesTab || notesChat));
     $root.find('[data-act="all-off"]').toggle(listTab && list(ui.tab).some(x => x.enabled));
-    $root.find('[data-act="new"]').toggle(ui.tab !== 'settings' && ui.tab !== 'notes' && !(ui.tab === 'chat' && !hasChat()))
+    $root.find('[data-act="folder-add"]').toggle(notesChat && !noteLock() && foldersOf().length < MAX_FOLDERS);
+    $root.find('[data-act="new"]').toggle(ui.tab !== 'settings' && !notesTab && !(ui.tab === 'chat' && !hasChat()))
         .attr('title', ui.tab === 'lib' ? 'สร้างแม่แบบ' : 'เพิ่มคำสั่ง');
-    $root.find('[data-ref="search"]').attr('placeholder', ui.tab === 'lib' ? 'ค้นหาในคลัง…' : 'ค้นหาคำสั่ง…');
+    $root.find('[data-ref="search"]').attr('placeholder', ui.tab === 'lib' ? 'ค้นหาในคลัง…' : notesTab ? 'ค้นหาสมุดจด…' : 'ค้นหาคำสั่ง…');
     renderStatus();
     renderChips();
     // กำลังพิมพ์สมุดจดของแชทเดิมอยู่: ไม่วาดทับ เคอร์เซอร์จะได้ไม่หลุด
     const ae = document.activeElement;
-    const typing = ui.tab === 'notes' && ae instanceof HTMLElement && $root[0].contains(ae)
+    const typing = notesTab && ae instanceof HTMLElement && $root[0].contains(ae)
         && ['note', 'book-title'].includes(ae.dataset.ref ?? '') && ae.dataset.chat === curChatId()
         && !!bookOf(String($(ae).closest('[data-book]').data('book') ?? ''));
     if (typing) updateNoteMeta();
@@ -937,6 +1082,35 @@ function renderStatus() {
 
 function renderChips() {
     const $chips = $root.find('[data-ref="chips"]');
+    if (ui.tab === 'notes') {
+        const folders = hasChat() ? foldersOf() : [];
+        if (!folders.length) { $chips.empty().hide(); return; }
+        const grouped = groupBooksByFolder(booksOf(), folders, {
+            filter: ui.noteFolder,
+            titleOf: bookTitle,
+            isLive: bookLive,
+        });
+        ui.noteFolder = grouped.activeFilter;
+        const items = [
+            { id: 'all', label: 'ทั้งหมด', ic: 'fa-layer-group', cnt: grouped.counts.all, live: liveBooks().length },
+            ...folders.map(f => ({
+                id: f.id,
+                label: f.name,
+                ic: 'fa-folder',
+                cnt: grouped.counts.byFolder[f.id]?.total || 0,
+                live: grouped.counts.byFolder[f.id]?.live || 0,
+            })),
+            ...(grouped.counts.uncategorized > 0 ? [{
+                id: NO_FOLDER,
+                label: 'ไม่มีโฟลเดอร์',
+                ic: 'fa-inbox',
+                cnt: grouped.counts.uncategorized,
+                live: grouped.counts.uncategorizedLive || 0,
+            }] : []),
+        ];
+        $chips.html(items.map(c => `<button class="ayc-fchip ${ui.noteFolder === c.id ? 'ayc-on' : ''} ${c.live > 0 && c.id !== 'all' ? 'ayc-chip-live' : ''}" data-folder="${esc(c.id)}">${icon(c.ic)}${esc(c.label)}<b>${c.cnt}</b></button>`).join('')).show();
+        return;
+    }
     if (ui.tab !== 'lib') { $chips.empty().hide(); return; }
     const hasMine = settings().myLibrary.length > 0;
     const all = libEntries();
@@ -982,10 +1156,21 @@ function viewList(scope) {
 function viewNotes() {
     if (!hasChat()) return emptyState('fa-comment-slash', 'ยังไม่ได้เปิดแชท', 'สมุดจดผูกกับแชท เปิดแชทก่อนแล้วค่อยจด');
     const books = booksOf();
+    const folders = foldersOf();
     const lockInfo = noteLock();
     const who = currentWho();
     const many = books.length > 1;
     const live = liveBooks().length;
+    const q = ui.query.trim();
+    const grouped = groupBooksByFolder(books, folders, {
+        filter: ui.noteFolder,
+        query: q,
+        titleOf: bookTitle,
+        isLive: bookLive,
+    });
+    ui.noteFolder = grouped.activeFilter;
+    const activeFolderObj = folderOf(ui.noteFolder);
+
     const lock = lockInfo ? `
   <div class="ayc-nw-lock ayc-mt" role="alert">
     <div>${icon('fa-lock')} <b>สมุดจดนี้เป็นของแชทอื่น ยังไม่ถูกส่ง</b></div>
@@ -1000,9 +1185,12 @@ function viewNotes() {
     const chat = esc(curChatId());
     const card = (b) => {
         const winOpen = isNoteWinOpen(b.id);
+        const collapsed = many && isBookCollapsed(b.id);
+        const peek = collapsed ? bookPreview(b.id) : '';
         return `
-<div class="ayc-card-plain ayc-notebox ${bookLive(b) ? 'ayc-on' : ''}" data-book="${esc(b.id)}">
+<div class="ayc-card-plain ayc-notebox ${bookLive(b) ? 'ayc-on' : ''} ${collapsed ? 'ayc-note-collapsed' : ''}" data-book="${esc(b.id)}">
   <div class="ayc-bookhead">
+    ${many ? `<button class="ayc-icon ayc-bookfold" data-act="note-fold" title="${collapsed ? 'กางสมุดเล่มนี้' : 'ย่อสมุดเล่มนี้'}" aria-label="${collapsed ? 'กางสมุดเล่มนี้' : 'ย่อสมุดเล่มนี้'}" aria-expanded="${!collapsed}">${icon(collapsed ? 'fa-chevron-right' : 'fa-chevron-down')}</button>` : ''}
     <label class="ayc-booktitle-wrap" title="${lockInfo ? '' : 'แตะเพื่อเปลี่ยนชื่อเล่ม'}">
       <input class="ayc-input ayc-booktitle" data-ref="book-title" data-chat="${chat}" value="${esc(String(b.title ?? ''))}" placeholder="${esc(bookTitle(b))}" maxlength="40" enterkeyhint="done" aria-label="ชื่อสมุด (แตะเพื่อเปลี่ยน)" ${lockInfo ? 'readonly' : ''}>
       ${lockInfo ? '' : icon('fa-pen ayc-booktitle-pen')}
@@ -1011,21 +1199,66 @@ function viewNotes() {
     <button class="ayc-icon ${winOpen ? 'ayc-on' : ''}" data-act="note-win" title="${winOpen ? 'ปิดหน้าต่างลอยของเล่มนี้' : 'เปิดเล่มนี้เป็นหน้าต่างลอย (จดไปพร้อมอ่านแชท)'}" aria-label="${winOpen ? 'ปิดหน้าต่างลอย' : 'เปิดเป็นหน้าต่างลอย'}" aria-pressed="${winOpen}">${icon(winOpen ? 'fa-window-restore' : 'fa-clone')}</button>
     <button class="ayc-icon" data-act="note-more" title="ตัวเลือก" aria-label="ตัวเลือก">${icon('fa-ellipsis-vertical')}</button>
   </div>
-  <textarea class="ayc-input ayc-note ${many ? 'ayc-note-sm' : ''}" data-ref="note" data-chat="${chat}" rows="${many ? 5 : 12}" spellcheck="false" ${lockInfo ? 'readonly' : ''}
+  ${collapsed ? `<button type="button" class="ayc-note-peek" data-act="note-unfold">
+    <span class="ayc-note-peekline ${peek ? '' : 'ayc-note-peek-empty'}">${esc(peek || 'ว่าง · แตะเพื่อเปิดจด')}</span>
+    <span class="ayc-notemeta" data-ref="note-meta">${esc(noteMetaText(b.id))}</span>
+  </button>` : `<textarea class="ayc-input ayc-note ${many ? 'ayc-note-sm' : ''}" data-ref="note" data-chat="${chat}" rows="${many ? 5 : 12}" spellcheck="false" ${lockInfo ? 'readonly' : ''}
     placeholder="จดอะไรก็ได้ที่อยากให้บอทจำตลอด เช่น&#10;- {{user}} แพ้ถั่ว&#10;- ซ่อนกุญแจไว้ใต้กระถางหน้าบ้าน&#10;- สัญญาว่าจะกลับมาก่อนพระจันทร์เต็มดวง">${esc(b.text)}</textarea>
-  <div class="ayc-notemeta" data-ref="note-meta"></div>
+  <div class="ayc-notemeta" data-ref="note-meta">${esc(noteMetaText(b.id))}</div>`}
 </div>`;
     };
+
+    const shownBooks = grouped.groups.flatMap(g => g.books);
+    const anyBookOpen = shownBooks.some(b => !isBookCollapsed(b.id));
+
+    let bodyHtml;
+    if (q && grouped.matchedCount === 0) {
+        bodyHtml = emptyState('fa-magnifying-glass', 'ไม่พบสมุดจดที่ค้นหา', '');
+    } else if (!folders.length) {
+        bodyHtml = `<div class="ayc-books">${(grouped.groups[0]?.books || []).map(card).join('')}</div>`;
+    } else {
+        const forceOpen = !!q || ui.noteFolder !== 'all';
+        bodyHtml = `<div class="ayc-folders">${grouped.groups.map(g => {
+            const collapsed = !forceOpen && isFolderCollapsed(g.id);
+            const summary = !g.totalCount ? 'ว่าง'
+                : g.liveCount > 0 ? `ส่ง ${g.liveCount}/${g.totalCount} เล่ม`
+                    : `${g.totalCount} เล่ม`;
+            const canToggle = !forceOpen;
+            return `
+<section class="ayc-folder ${collapsed ? 'ayc-folder-collapsed' : ''} ${g.liveCount > 0 ? 'ayc-folder-live' : ''}" data-folder-sec="${esc(g.id)}">
+  <div class="ayc-folder-head">
+    <button type="button" class="ayc-folder-toggle" data-act="folder-toggle" data-fid="${esc(g.id)}" aria-expanded="${!collapsed}" ${canToggle ? '' : 'disabled'}>
+      ${canToggle ? icon(collapsed ? 'fa-chevron-right' : 'fa-chevron-down', 'ayc-folder-chev') : ''}
+      ${icon(g.isUncategorized ? 'fa-inbox' : (collapsed ? 'fa-folder' : 'fa-folder-open'), 'ayc-folder-ic')}
+      <span class="ayc-folder-name">${esc(g.name)}</span>
+      <small class="ayc-folder-cnt">${esc(summary)}</small>
+    </button>
+    ${!lockInfo && !g.isUncategorized && books.length < MAX_BOOKS ? `<button class="ayc-icon" data-act="folder-add-book" data-fid="${esc(g.id)}" title="เพิ่มสมุดในโฟลเดอร์นี้" aria-label="เพิ่มสมุดในโฟลเดอร์นี้">${icon('fa-plus')}</button>` : ''}
+    ${!lockInfo && !g.isUncategorized ? `<button class="ayc-icon" data-act="folder-more" data-fid="${esc(g.id)}" title="ตัวเลือกโฟลเดอร์" aria-label="ตัวเลือกโฟลเดอร์">${icon('fa-ellipsis-vertical')}</button>` : ''}
+  </div>
+  ${collapsed ? '' : `<div class="ayc-folder-body">${g.books.length
+                ? `<div class="ayc-books">${g.books.map(card).join('')}</div>`
+                : `<div class="ayc-folder-empty">โฟลเดอร์นี้ยังไม่มีสมุด${lockInfo ? '' : ' · กด + เพื่อเพิ่มเล่มใหม่ หรือกด ⋮ บนสมุดเล่มอื่นเพื่อย้ายเข้ามา'}</div>`}</div>`}
+</section>`;
+        }).join('')}</div>`;
+    }
+
+    const folderMeta = folders.length ? ` · ${folders.length} โฟลเดอร์` : '';
+    const addLabel = activeFolderObj ? `เพิ่มสมุดใน “${activeFolderObj.name}”` : 'เพิ่มสมุดเล่มใหม่';
     return `
-<h3 class="ayc-h">${icon('fa-feather-pointed')} สมุดจดของแชทนี้ <small>${esc(who.name || '')} · ${many ? `ส่งอยู่ ${live} จาก ${books.length} เล่ม` : 'ส่งให้โมเดลทุกเทิร์น'} · บันทึกเองขณะพิมพ์</small></h3>
+<div class="ayc-hrow">
+  <h3 class="ayc-h">${icon('fa-feather-pointed')} สมุดจดของแชทนี้ <small>${esc(who.name || '')} · ${many ? `ส่งอยู่ ${live} จาก ${books.length} เล่ม` : 'ส่งให้โมเดลทุกเทิร์น'}${folderMeta} · บันทึกเองขณะพิมพ์</small></h3>
+  ${shownBooks.length > 1 ? `<button class="ayc-link ayc-foldall" data-act="notes-fold-all">${icon(anyBookOpen ? 'fa-compress' : 'fa-expand')} ${anyBookOpen ? 'ย่อทุกเล่ม' : 'กางทุกเล่ม'}</button>` : ''}
+</div>
 ${lock}
-<div class="ayc-books">${books.map(card).join('')}</div>
-${lockInfo || books.length >= MAX_BOOKS ? '' : `<button class="ayc-btn ayc-mt ayc-wide" data-act="note-add">${icon('fa-plus')} เพิ่มสมุดเล่มใหม่</button>`}
+${bodyHtml}
+${lockInfo || books.length >= MAX_BOOKS ? '' : `<button class="ayc-btn ayc-mt ayc-wide" data-act="note-add">${icon('fa-plus')} ${esc(addLabel)}</button>`}
 <div class="ayc-row ayc-mt">
-  <button class="ayc-btn" data-act="export" data-only="books" ${books.some(bookHasContent) ? '' : 'disabled'}>${icon('fa-file-export')} ส่งออกสมุด</button>
+  ${lockInfo || folders.length >= MAX_FOLDERS ? '' : `<button class="ayc-btn" data-act="folder-add">${icon('fa-folder-plus')} สร้างโฟลเดอร์</button>`}
+  <button class="ayc-btn" data-act="export" data-only="books" ${books.some(bookHasContent) || folders.length ? '' : 'disabled'}>${icon('fa-file-export')} ส่งออกสมุด</button>
   <button class="ayc-btn" data-act="import">${icon('fa-file-import')} นำเข้า</button>
 </div>
-<div class="ayc-hint">แยกเรื่องเป็นหลายเล่มได้ เช่น ข้อเท็จจริงถาวร / สิ่งที่ใช้ชั่วคราว / ไอเดียที่ยังไม่อยากให้บอทรู้ แต่ละเล่มมีสวิตช์ส่งของตัวเอง ปิดไว้ = เก็บข้อความไว้แต่ไม่ส่ง ไม่ต้องคัดลอกไปเก็บที่อื่น · ปุ่ม ${icon('fa-clone')} เปิดเล่มนั้นเป็นหน้าต่างลอย เปิดหลายเล่มพร้อมกันได้ · ต่างจากคำสั่ง: สมุดจดถูกส่งเป็น “ข้อเท็จจริงที่ต้องจำ” ไม่ใช่คำสั่งให้ทำตาม ส่งแยกที่ความลึก ${Number(settings().noteDepth)} (ปรับได้ในตั้งค่า) · ล็อกกับแชทนี้: ถ้าแชทถูกแตกกิ่งหรือคัดลอก สมุดที่ติดไปจะไม่ถูกส่งจนกว่าจะกด “ใช้กับแชทนี้” · ใช้ {{char}} {{user}} ได้ · เพิ่มบรรทัดจาก Quick Reply ด้วย <code>/ayc-note ข้อความ</code> หรือ <code>/ayc-note name=ชื่อเล่ม ข้อความ</code></div>`;
+<div class="ayc-hint">จัดหมวดหมู่สมุดจดด้วย <b>โฟลเดอร์</b> ได้ (สูงสุด ${MAX_FOLDERS} โฟลเดอร์ · ${MAX_BOOKS} เล่มต่อแชท) ย่อโฟลเดอร์หรือย่อทีละเล่มได้เมื่อโน้ตเยอะ · กด ⋮ บนโฟลเดอร์เพื่อเปิด/หยุดส่งทั้งโฟลเดอร์ หรือลบโฟลเดอร์ (สมุดข้างในไม่หาย) · ปุ่ม ${icon('fa-clone')} เปิดเล่มนั้นเป็นหน้าต่างลอย เปิดหลายเล่มพร้อมกันได้ · ส่งแยกที่ความลึก ${Number(settings().noteDepth)} (ปรับได้ในตั้งค่า) · ใช้ {{char}} {{user}} ได้ · Quick Reply: <code>/ayc-note ข้อความ</code>, <code>/ayc-note folder=ชื่อโฟลเดอร์ name=ชื่อเล่ม ข้อความ</code> หรือ <code>/ayc-note folder=ชื่อโฟลเดอร์ on=false</code></div>`;
 }
 
 let noteMetaTimer = 0;
@@ -1098,13 +1331,15 @@ function bookPreview(id) {
 }
 
 /** เพิ่มเล่มใหม่ท้ายลิสต์ · คืน id หรือ null */
-function addBook({ title = '', text = '', on = true } = {}) {
+function addBook({ title = '', text = '', on = true, folder = '' } = {}) {
     if (!hasChat()) { toastr.warning('ยังไม่ได้เปิดแชท'); return null; }
     if (noteLock()) { toastr.warning('สมุดของแชทนี้ติดมาจากแชทอื่น เลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); return null; }
     const books = booksOf(true);
     if (books.length >= MAX_BOOKS) { toastr.warning(`มีได้สูงสุด ${MAX_BOOKS} เล่มต่อแชท`); return null; }
-    const b = { id: uid(), title, text, on };
+    const fid = folder && folderOf(folder) ? folder : '';
+    const b = { id: uid(), title, text, on, ...(fid ? { folder: fid } : {}) };
     books.push(b);
+    if (fid && isFolderCollapsed(fid)) setFolderCollapsed(fid, false);
     claimNote(chatStore(true));
     save('chat');
     applyInjection();
@@ -1117,6 +1352,7 @@ function deleteBook(id) {
     const i = books.findIndex(b => b.id === id);
     if (i < 0 || books.length <= 1) return;
     books.splice(i, 1);
+    setBookCollapsed(id, false);
     save('chat');
     applyInjection();
     forgetNoteWin(id);
@@ -1124,14 +1360,205 @@ function deleteBook(id) {
 }
 
 function moveBook(id, dir) {
-    const books = booksOf(true);
-    const i = books.findIndex(b => b.id === id);
-    const j = i + dir;
-    if (i < 0 || j < 0 || j >= books.length) return;
-    [books[i], books[j]] = [books[j], books[i]];
+    if (!moveBookInFolder(booksOf(true), id, dir, foldersOf())) return;
     save('chat');
     applyInjection();
     noteChanged();
+}
+
+// ───────────────────────── folder mutations & sheets ─────────────────────────
+
+function addFolder(rawName) {
+    if (!hasChat()) { toastr.warning('ยังไม่ได้เปิดแชท'); return null; }
+    if (noteLock()) { toastr.warning('สมุดของแชทนี้ติดมาจากแชทอื่น เลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); return null; }
+    const name = normalizeFolderName(rawName);
+    if (!name) { toastr.warning('ใส่ชื่อโฟลเดอร์ก่อน'); return null; }
+    const folders = foldersOf(true);
+    if (findFolderByName(folders, name)) { toastr.warning(`มีโฟลเดอร์ “${name}” อยู่แล้ว`); return null; }
+    if (folders.length >= MAX_FOLDERS) { toastr.warning(`มีได้สูงสุด ${MAX_FOLDERS} โฟลเดอร์ต่อแชท`); return null; }
+    const f = { id: 'f_' + uid(), name };
+    folders.push(f);
+    claimNote(chatStore(true));
+    save('chat');
+    noteChanged();
+    return f;
+}
+
+function ensureFolderByName(rawName) {
+    const name = normalizeFolderName(rawName);
+    if (!name) return null;
+    return findFolderByName(foldersOf(), name) ?? addFolder(name);
+}
+
+function renameFolder(id, rawName) {
+    if (noteLock()) return false;
+    const name = normalizeFolderName(rawName);
+    if (!name) { toastr.warning('ใส่ชื่อโฟลเดอร์ก่อน'); return false; }
+    const folders = foldersOf(true);
+    const f = folders.find(x => x.id === id);
+    if (!f) return false;
+    const dup = findFolderByName(folders, name);
+    if (dup && dup.id !== id) { toastr.warning(`มีโฟลเดอร์ “${name}” อยู่แล้ว`); return false; }
+    f.name = name;
+    claimNote(chatStore(true));
+    save('chat');
+    noteChanged();
+    return true;
+}
+
+function deleteFolder(id) {
+    if (noteLock()) return null;
+    const res = deleteFolderFromState(booksOf(true), foldersOf(true), id);
+    if (!res.removed) return null;
+    setFolderCollapsed(id, false);
+    if (ui.noteFolder === id) ui.noteFolder = 'all';
+    save('chat');
+    noteChanged();
+    return res;
+}
+
+function reorderFolder(id, dir) {
+    if (noteLock()) return;
+    if (!moveFolder(foldersOf(true), id, dir)) return;
+    save('chat');
+    noteChanged();
+}
+
+function setBookFolder(id, folderId) {
+    if (noteLock()) return false;
+    const st = chatStore(true);
+    if (!st) return false;
+    const b = booksOf(true).find(x => x.id === id);
+    if (!b) return false;
+    const fid = folderId && folderOf(folderId) ? folderId : '';
+    if (fid) b.folder = fid;
+    else delete b.folder;
+    if (fid && isFolderCollapsed(fid)) setFolderCollapsed(fid, false);
+    claimNote(st);
+    save('chat');
+    noteChanged();
+    return true;
+}
+
+function setFolderBooksOn(folderId, on) {
+    if (noteLock()) return 0;
+    const folders = foldersOf();
+    const books = booksOf(true);
+    let n = 0;
+    for (const b of books) {
+        if (resolveBookFolderId(b, folders) === folderId && b.on !== !!on) {
+            b.on = !!on;
+            n++;
+        }
+    }
+    if (!n) return 0;
+    save('chat');
+    applyInjection();
+    noteChanged();
+    return n;
+}
+
+async function promptCreateFolder(assignBookId = null) {
+    const name = await promptBox({
+        title: 'สร้างโฟลเดอร์ใหม่',
+        placeholder: 'เช่น ตัวละคร, ไทม์ไลน์, กฎโลก, ฉากนี้',
+        ok: 'สร้าง',
+    });
+    if (name === null) return null;
+    const f = addFolder(name);
+    if (!f) return null;
+    if (assignBookId) {
+        setBookFolder(assignBookId, f.id);
+        toastr.success(`ย้ายไปโฟลเดอร์ “${f.name}” แล้ว`, '', { timeOut: 1600 });
+    } else {
+        if (ui.noteFolder !== 'all') { ui.noteFolder = f.id; render(); }
+        toastr.success(`สร้างโฟลเดอร์ “${f.name}” แล้ว`, '', { timeOut: 1600 });
+    }
+    return f;
+}
+
+async function openMoveToFolderSheet(id) {
+    const b = bookOf(id);
+    if (!b || noteLock()) return;
+    const folders = foldersOf();
+    const curId = resolveBookFolderId(b, folders);
+    const items = [
+        ...folders.map(f => ({
+            value: 'f:' + f.id,
+            label: f.name,
+            icon: curId === f.id ? 'fa-check' : 'fa-folder',
+            hint: curId === f.id ? 'อยู่ที่นี่แล้ว' : '',
+        })),
+        { value: 'none', label: 'ไม่มีโฟลเดอร์', icon: !curId ? 'fa-check' : 'fa-inbox', hint: !curId ? 'อยู่ที่นี่แล้ว' : '' },
+        '-',
+        { value: 'new', label: 'สร้างโฟลเดอร์ใหม่แล้วใส่เลย', icon: 'fa-folder-plus', disabled: folders.length >= MAX_FOLDERS },
+    ];
+    const choice = await actionSheet({ title: 'ย้ายเข้าโฟลเดอร์', sub: bookTitle(b), items });
+    if (!choice) return;
+    if (choice === 'new') {
+        await promptCreateFolder(id);
+    } else if (choice === 'none') {
+        if (curId) {
+            setBookFolder(id, '');
+            toastr.success('ย้ายออกนอกโฟลเดอร์แล้ว', '', { timeOut: 1500 });
+        }
+    } else if (choice.startsWith('f:')) {
+        const fid = choice.slice(2);
+        const f = folderOf(fid);
+        if (f && fid !== curId) {
+            setBookFolder(id, fid);
+            toastr.success(`ย้ายไปโฟลเดอร์ “${f.name}” แล้ว`, '', { timeOut: 1500 });
+        }
+    }
+}
+
+async function openFolderMoreSheet(fid) {
+    const f = folderOf(fid);
+    if (!f || noteLock()) return;
+    const folders = foldersOf();
+    const books = booksOf();
+    const idx = folders.findIndex(x => x.id === fid);
+    const inFolder = books.filter(b => resolveBookFolderId(b, folders) === fid);
+    const hasOff = inFolder.some(b => !b.on);
+    const hasOn = inFolder.some(b => b.on);
+    const choice = await actionSheet({
+        title: f.name,
+        sub: inFolder.length ? `โฟลเดอร์ · ${inFolder.length} เล่ม` : 'โฟลเดอร์ว่าง',
+        items: [
+            { value: 'add', label: 'เพิ่มสมุดในโฟลเดอร์นี้', icon: 'fa-plus', disabled: books.length >= MAX_BOOKS },
+            { value: 'rename', label: 'เปลี่ยนชื่อโฟลเดอร์', icon: 'fa-pen' },
+            ...(hasOff ? [{ value: 'all-on', label: 'เปิดส่งทุกเล่มในโฟลเดอร์', icon: 'fa-toggle-on' }] : []),
+            ...(hasOn ? [{ value: 'all-off', label: 'หยุดส่งทุกเล่มในโฟลเดอร์', icon: 'fa-toggle-off' }] : []),
+            ...(folders.length > 1 ? [
+                { value: 'up', label: 'เลื่อนขึ้น', icon: 'fa-arrow-up', disabled: idx <= 0 },
+                { value: 'down', label: 'เลื่อนลง', icon: 'fa-arrow-down', disabled: idx >= folders.length - 1 },
+            ] : []),
+            '-',
+            { value: 'delete', label: 'ลบโฟลเดอร์', icon: 'fa-trash-can', danger: true, hint: 'สมุดจดข้างในไม่หาย จะย้ายออกมานอกโฟลเดอร์' },
+        ],
+    });
+    if (choice === 'add') {
+        const nid = addBook({ folder: fid });
+        if (nid) { render(); requestAnimationFrame(() => focusBookTitle(nid)); }
+    } else if (choice === 'rename') {
+        const name = await promptBox({ title: 'เปลี่ยนชื่อโฟลเดอร์', value: f.name, placeholder: 'ชื่อโฟลเดอร์', ok: 'บันทึก' });
+        if (name !== null && renameFolder(fid, name)) {
+            toastr.success('เปลี่ยนชื่อโฟลเดอร์แล้ว', '', { timeOut: 1400 });
+        }
+    } else if (choice === 'all-on' || choice === 'all-off') {
+        const on = choice === 'all-on';
+        const n = setFolderBooksOn(fid, on);
+        if (n) toastr.info(`${on ? 'เปิดส่ง' : 'หยุดส่ง'} ${n} เล่มใน “${f.name}” แล้ว`, '', { timeOut: 1800 });
+    } else if (choice === 'up' || choice === 'down') {
+        reorderFolder(fid, choice === 'up' ? -1 : 1);
+    } else if (choice === 'delete') {
+        const text = inFolder.length
+            ? `สมุดจดทั้ง ${inFolder.length} เล่มข้างในจะไม่หาย แค่ย้ายไปอยู่ใน “ไม่มีโฟลเดอร์”`
+            : 'โฟลเดอร์ว่างนี้จะถูกลบออก';
+        if (!(await confirmBox({ title: `ลบโฟลเดอร์ “${f.name}”?`, text, ok: 'ลบ', danger: true }))) return;
+        const res = deleteFolder(fid);
+        if (res) toastr.info(`ลบโฟลเดอร์ “${f.name}” แล้ว${res.movedCount ? ` (ย้าย ${res.movedCount} เล่มออกนอกโฟลเดอร์)` : ''}`, '', { timeOut: 2000 });
+    }
 }
 
 /** ใช้สมุดจดที่ติดมากับแชทนี้ต่อ (ย้ายเจ้าของมาเป็นแชทนี้ ทุกเล่ม) */
@@ -1145,9 +1572,9 @@ function adoptNote() {
     toastr.success('สมุดจดเป็นของแชทนี้แล้ว จะถูกส่งตั้งแต่เทิร์นถัดไป', '', { timeOut: 2000 });
 }
 
-/** ทิ้งสมุดจดที่ติดมา (ทุกเล่ม) แล้วเริ่มสมุดว่างของแชทนี้ */
+/** ทิ้งสมุดจดที่ติดมา (ทุกเล่มและโฟลเดอร์) แล้วเริ่มสมุดว่างของแชทนี้ */
 async function freshNote() {
-    const msg = 'ข้อความทุกเล่มที่ติดมาจากแชทอื่นจะถูกลบออกจากแชทนี้ (แชทต้นทางไม่เป็นอะไร)';
+    const msg = 'ข้อความทุกเล่มและโฟลเดอร์ที่ติดมาจากแชทอื่นจะถูกลบออกจากแชทนี้ (แชทต้นทางไม่เป็นอะไร)';
     const ok = await (($root && !$root.hasClass('ayc-hidden'))
         ? confirmBox({ title: 'เริ่มสมุดใหม่?', text: msg, ok: 'เริ่มใหม่', danger: true })
         : Promise.resolve(window.confirm(`เริ่มสมุดใหม่? ${msg}`)));
@@ -1155,6 +1582,8 @@ async function freshNote() {
     const st = chatStore(false);
     if (!st) return;
     st.books = [{ id: MAIN_BOOK, title: '', text: '', on: true }];
+    st.folders = [];
+    ui.noteFolder = 'all';
     claimNote(st);
     save('chat');
     applyInjection();
@@ -1651,13 +2080,14 @@ const CHAT_PARTS = new Set(['chat', 'books']);
 const bookHasContent = (b) => !!(String(b?.text ?? '').trim() || String(b?.title ?? '').trim());
 
 /** แผ่นเลือกส่วนที่จะส่งออก/นำเข้า · คืน Set ของส่วนที่เลือก หรือ null ถ้ายกเลิก */
-function partsSheet({ title, iconName, counts, reason, hint = '', top = '', ok, pre = null }) {
+function partsSheet({ title, iconName, counts, countText = null, reason, hint = '', top = '', ok, pre = null }) {
     return new Promise(resolve => {
         const rows = PARTS.map(([k, ic, label, unit]) => {
             const why = reason(k);
             const on = !why && (!pre || pre.has(k));
+            const sub = countText?.[k] ?? (counts[k] ? `${counts[k]} ${unit}` : '');
             return `<div class="ayc-setrow ${why ? 'ayc-disabled' : ''}">
-    <div class="ayc-grow"><b>${icon(ic)} ${label}</b><small>${counts[k] ? `${counts[k]} ${unit}` : ''}${counts[k] && why ? ' · ' : ''}${esc(why)}</small></div>
+    <div class="ayc-grow"><b>${icon(ic)} ${label}</b><small>${esc(sub)}${sub && why ? ' · ' : ''}${esc(why)}</small></div>
     ${switchHtml(on, `data-part="${k}" ${why ? 'disabled' : ''}`, label)}
   </div>`;
         }).join('');
@@ -1699,19 +2129,26 @@ async function exportData(pre = null) {
     const s = settings();
     const chatOk = hasChat();
     const books = chatOk ? booksOf().filter(bookHasContent) : [];
-    const counts = { global: s.global.length, myLibrary: s.myLibrary.length, chat: chatOk ? list('chat').length : 0, books: books.length };
+    const folders = chatOk ? foldersOf() : [];
+    const counts = { global: s.global.length, myLibrary: s.myLibrary.length, chat: chatOk ? list('chat').length : 0, books: books.length || folders.length };
+    const bookSub = [books.length ? `${books.length} เล่ม` : '', folders.length ? `${folders.length} โฟลเดอร์` : ''].filter(Boolean).join(' · ');
     const who = chatOk ? currentWho() : null;
     const picked = await partsSheet({
-        title: 'ส่งออก', iconName: 'fa-file-export', ok: 'ส่งออก', counts, pre,
+        title: 'ส่งออก', iconName: 'fa-file-export', ok: 'ส่งออก', counts,
+        countText: { books: bookSub }, pre,
         reason: k => (CHAT_PARTS.has(k) && !chatOk ? 'ยังไม่ได้เปิดแชท' : !counts[k] ? 'ว่าง' : ''),
-        hint: `ได้ไฟล์ JSON ไฟล์เดียว ย้ายไปเครื่องอื่นแล้วกด <b>นำเข้า</b> ได้เลย · คำสั่งแชทนี้และสมุดจดเอามาจากแชทที่เปิดอยู่${who?.name ? ` (${esc(who.name)})` : ''} ตอนนำเข้าจะลงแชทที่เปิดอยู่ในเครื่องนั้น · สมุดจดของแชทอื่นให้เปิดแชทนั้นแล้วส่งออกอีกไฟล์`,
+        hint: `ได้ไฟล์ JSON ไฟล์เดียว ย้ายไปเครื่องอื่นแล้วกด <b>นำเข้า</b> ได้เลย · คำสั่งแชทนี้และสมุดจด (พร้อมโฟลเดอร์) เอามาจากแชทที่เปิดอยู่${who?.name ? ` (${esc(who.name)})` : ''} ตอนนำเข้าจะลงแชทที่เปิดอยู่ในเครื่องนั้น · สมุดจดของแชทอื่นให้เปิดแชทนั้นแล้วส่งออกอีกไฟล์`,
     });
     if (!picked) return;
     const data = { format: 'as-you-command', version: 2, exported: new Date().toISOString() };
     if (picked.has('global')) data.global = s.global;
     if (picked.has('myLibrary')) data.myLibrary = s.myLibrary;
     if (picked.has('chat')) data.chat = list('chat');
-    if (picked.has('books')) data.books = books.map(b => ({ title: bookTitle(b), text: String(b.text ?? ''), on: !!b.on }));
+    if (picked.has('books')) {
+        const exp = buildBooksExport(books, folders, { titleOf: bookTitle });
+        data.books = exp.books;
+        if (exp.folders.length) data.folders = exp.folders;
+    }
     const fromChat = picked.has('chat') || picked.has('books');
     if (fromChat) data.from = { chat: curChatId(), bot: who?.name || '' };
     const date = new Date().toISOString().slice(0, 10);
@@ -1751,13 +2188,15 @@ async function importData(file) {
         return;
     }
     const clean = (arr) => (Array.isArray(arr) ? arr : []).filter(x => x && typeof x.text === 'string' && x.text.trim());
+    const inFolders = Array.isArray(data.folders) ? data.folders.filter(f => normalizeFolderName(typeof f === 'string' ? f : f?.name)) : [];
     const got = {
         global: clean(data.global),
         myLibrary: clean(data.myLibrary),
         chat: clean(data.chat),
         books: (Array.isArray(data.books) ? data.books : []).filter(b => b && typeof b.text === 'string' && bookHasContent(b)),
     };
-    const counts = Object.fromEntries(PARTS.map(([k]) => [k, got[k].length]));
+    const counts = Object.fromEntries(PARTS.map(([k]) => [k, k === 'books' ? (got.books.length || inFolders.length) : got[k].length]));
+    const bookSub = [got.books.length ? `${got.books.length} เล่ม` : '', inFolders.length ? `${inFolders.length} โฟลเดอร์` : ''].filter(Boolean).join(' · ');
     if (!Object.values(counts).some(Boolean)) { toastr.warning('ไฟล์นี้ไม่มีคำสั่งหรือสมุดจด'); return; }
     if (!$root || $root.hasClass('ayc-hidden')) openOverlay();
 
@@ -1768,11 +2207,12 @@ async function importData(file) {
     const hasChatParts = counts.chat || counts.books;
     const picked = await partsSheet({
         title: 'นำเข้า', iconName: 'fa-file-import', ok: 'นำเข้า', counts,
+        countText: { books: bookSub },
         reason: k => (!counts[k] ? 'ไม่มีในไฟล์'
             : CHAT_PARTS.has(k) && !chatOk ? 'เปิดแชทที่จะใส่ก่อน แล้วนำเข้าอีกครั้ง'
                 : k === 'books' && locked ? 'สมุดของแชทนี้ติดมาจากแชทอื่น เลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน' : ''),
         top: hasChatParts && chatOk ? `<div class="ayc-hint ayc-mb">${icon('fa-circle-info')} คำสั่งแชทนี้และสมุดจด${from ? `จาก “${esc(from)}”` : ''} จะลงแชทที่เปิดอยู่ตอนนี้${who?.name ? ` (${esc(who.name)})` : ''}</div>` : '',
-        hint: `เพิ่มต่อจากของเดิม ไม่ลบอะไร · รายการที่ชื่อและข้อความตรงกับที่มีอยู่แล้วจะถูกข้าม · สมุดจดมีได้สูงสุด ${MAX_BOOKS} เล่มต่อแชท`,
+        hint: `เพิ่มต่อจากของเดิม ไม่ลบอะไร · รายการที่ชื่อและข้อความตรงกับที่มีอยู่แล้วจะถูกข้าม · สมุดจดมีได้สูงสุด ${MAX_BOOKS} เล่ม / ${MAX_FOLDERS} โฟลเดอร์ต่อแชท`,
     });
     if (!picked) return;
 
@@ -1817,17 +2257,26 @@ async function importData(file) {
         }
         if (picked.has('books') && st && !noteLock()) {
             const books = booksOf(true);
-            const have = books.map(b => ({ title: bookTitle(b), text: String(b.text ?? '') }));
-            // แชทที่ยังไม่เคยจด (มีแต่เล่มแรกที่ว่าง): แทนที่เล่มว่างนั้น ไม่ต้องมีเล่มเปล่าค้างไว้ข้างบน
-            const blank = books.length === 1 && !bookHasContent(books[0]);
-            let first = true;
-            const n = take(got.books, have, b => {
-                if (first && blank) books.length = 0;
-                first = false;
-                if (books.length >= MAX_BOOKS) { full++; return; }
-                books.push({ id: books.length ? uid() : MAIN_BOOK, title: String(b.title || '').slice(0, 40), text: b.text, on: b.on !== false });
+            const folders = foldersOf(true);
+            const plan = planBookImport(got.books, inFolders, books, folders, {
+                titleOf: bookTitle,
+                bookHasContent,
+                maxBooks: MAX_BOOKS,
+                maxFolders: MAX_FOLDERS,
+                makeId: () => uid(),
+                mainBookId: MAIN_BOOK,
             });
-            if (n - full) done.push(`สมุดจด ${n - full} เล่ม`);
+            for (const f of plan.foldersToAdd) folders.push({ id: 'f_' + f.id, name: f.name });
+            const remap = new Map(plan.foldersToAdd.map(f => [f.id, 'f_' + f.id]));
+            if (plan.replaceBlank) books.length = 0;
+            for (const b of plan.booksToAdd) {
+                if (b.folder && remap.has(b.folder)) b.folder = remap.get(b.folder);
+                books.push(b);
+            }
+            dup += plan.skippedDup;
+            full += plan.skippedFull;
+            if (plan.booksToAdd.length) done.push(`สมุดจด ${plan.booksToAdd.length} เล่ม`);
+            if (plan.foldersToAdd.length) done.push(`โฟลเดอร์ ${plan.foldersToAdd.length}`);
             claimNote(st);
         }
         save('chat');
@@ -2071,24 +2520,60 @@ function registerCommands() {
         name: 'ayc-note',
         returns: 'ข้อความในสมุดจดเล่มนั้น',
         namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({ name: 'folder', description: 'ชื่อโฟลเดอร์ (สร้างให้ถ้ายังไม่มี · ใช้กับ on=true/false โดยไม่ใส่ name เพื่อเปิด/ปิดส่งทั้งโฟลเดอร์)', typeList: [ARGUMENT_TYPE.STRING] }),
             SlashCommandNamedArgument.fromProps({ name: 'name', description: 'ชื่อเล่ม (ไม่ใส่ = เล่มแรก) ถ้ายังไม่มีเล่มชื่อนี้และใส่ข้อความด้วย จะสร้างเล่มใหม่ให้', typeList: [ARGUMENT_TYPE.STRING] }),
             SlashCommandNamedArgument.fromProps({ name: 'on', description: 'true = ส่งเล่มนี้ให้โมเดล · false = หยุดส่ง (ข้อความยังอยู่)', typeList: [ARGUMENT_TYPE.BOOLEAN] }),
         ],
         unnamedArgumentList: [SlashCommandArgument.fromProps({ description: 'ข้อความที่จะเพิ่มเป็นบรรทัดใหม่ (ไม่ใส่ = เปิด/ปิดหน้าต่าง)', typeList: [ARGUMENT_TYPE.STRING] })],
-        helpString: 'ไม่ใส่อะไร = เปิด/ปิดหน้าต่างสมุดจดแบบลอย · <code>name=ชื่อเล่ม</code> = เปิด/ปิดหน้าต่างของเล่มนั้น · ใส่ข้อความ = เพิ่มเป็นบรรทัดใหม่ท้ายเล่ม เช่น <code>/ayc-note {{user}} ซ่อนกุญแจไว้ใต้กระถาง</code> หรือ <code>/ayc-note name=ชั่วคราว ฝนตกทั้งคืน</code> · <code>on=false</code> หยุดส่งเล่มนั้นชั่วคราว เช่น <code>/ayc-note name=ชั่วคราว on=false</code>',
+        helpString: 'ไม่ใส่อะไร = เปิด/ปิดหน้าต่างสมุดจดแบบลอย · <code>name=ชื่อเล่ม</code> = เปิด/ปิดหน้าต่างของเล่มนั้น · <code>folder=ชื่อโฟลเดอร์</code> = เปิดแท็บสมุดจดกรองตามโฟลเดอร์ หรือใช้กับ <code>on=false</code> เพื่อหยุดส่งทั้งโฟลเดอร์ · ใส่ข้อความ = เพิ่มเป็นบรรทัดใหม่ท้ายเล่ม เช่น <code>/ayc-note folder=ตัวละคร name=คุณชาย มีแผลเป็นที่ข้อมือ</code>',
         callback: (args, value) => {
             const line = String(value ?? '').trim();
             const name = String(args?.name ?? '').trim();
+            const folderName = normalizeFolderName(args?.folder ?? '');
             const onArg = args?.on == null || args.on === '' ? null : !['false', 'off', '0', 'no'].includes(String(args.on).toLowerCase());
             if (!hasChat()) {
-                if (!line && !name && onArg === null) { toggleNoteWin(); refresh(); return ''; }
+                if (!line && !name && !folderName && onArg === null) { toggleNoteWin(); refresh(); return ''; }
                 toastr.warning('ยังไม่ได้เปิดแชท'); return '';
             }
+            const findFolder = () => {
+                if (!folderName) return null;
+                const all = foldersOf();
+                const exact = findFolderByName(all, folderName);
+                if (exact) return exact;
+                const q = folderName.toLowerCase();
+                return all.find(f => String(f.name || '').toLowerCase().includes(q)) ?? null;
+            };
+            // folder-only actions: open folder view, or toggle all books in folder on/off
+            if (folderName && !name && !line) {
+                const f = findFolder();
+                if (!f) { toastr.warning(`ไม่พบโฟลเดอร์ “${folderName}”`); return ''; }
+                if (onArg === null) {
+                    ui.noteFolder = f.id;
+                    openOverlay('notes');
+                    return f.name;
+                }
+                if (noteLock()) { toastr.warning('สมุดจดของแชทนี้ติดมาจากแชทอื่น เปิดสมุดจดแล้วเลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); openNoteWin(); return ''; }
+                const n = setFolderBooksOn(f.id, onArg);
+                toastr.info(n ? `${onArg ? 'เปิดส่ง' : 'หยุดส่ง'} ${n} เล่มในโฟลเดอร์ “${f.name}” แล้ว` : `โฟลเดอร์ “${f.name}” ${onArg ? 'เปิดส่งอยู่แล้ว' : 'หยุดส่งอยู่แล้ว'}`, '', { timeOut: 1600 });
+                return f.name;
+            }
+            const existingFolder = findFolder();
             const find = () => {
-                if (!name) return booksOf()[0];
-                const n = name.toLowerCase();
                 const all = booksOf();
-                return all.find(b => bookTitle(b).toLowerCase() === n) ?? all.find(b => bookTitle(b).toLowerCase().includes(n)) ?? null;
+                if (folderName) {
+                    if (!existingFolder) return null;
+                    const inFolder = all.filter(b => resolveBookFolderId(b, foldersOf()) === existingFolder.id);
+                    if (!name) return inFolder[0] ?? null;
+                    const n = name.toLowerCase();
+                    return inFolder.find(b => bookTitle(b).toLowerCase() === n)
+                        ?? inFolder.find(b => bookTitle(b).toLowerCase().includes(n))
+                        ?? null;
+                }
+                if (!name) return all[0];
+                const n = name.toLowerCase();
+                return all.find(b => bookTitle(b).toLowerCase() === n)
+                    ?? all.find(b => bookTitle(b).toLowerCase().includes(n))
+                    ?? null;
             };
             let b = find();
             if (!line && onArg === null) {
@@ -2099,7 +2584,8 @@ function registerCommands() {
             if (noteLock()) { toastr.warning('สมุดจดของแชทนี้ติดมาจากแชทอื่น เปิดสมุดจดแล้วเลือก “ใช้กับแชทนี้” หรือ “เริ่มสมุดใหม่” ก่อน'); openNoteWin(); return ''; }
             if (!b) {
                 if (!line) { toastr.warning(`ไม่พบสมุดเล่ม “${name}”`); return ''; }
-                const id = addBook({ title: name });
+                const targetFolder = folderName ? (existingFolder ?? ensureFolderByName(folderName)) : null;
+                const id = addBook({ title: name || folderName, folder: targetFolder?.id || '' });
                 if (!id) return '';
                 b = bookOf(id);
             }
@@ -2201,11 +2687,13 @@ jQuery(async () => {
                 return { hasChat: ok, chatId: ok ? curChatId() : '', who: ok ? (currentWho().name || curChatId()) : '', lock: ok ? noteLock() : null };
             },
             books: () => booksOf(),
+            folders: () => foldersOf(),
+            folderOf: folderOfBook,
             titleOf: bookTitle,
             preview: bookPreview,
             rename: (id, title, chatId) => renameBook(id, title, chatId, 'win'),
             isLive: (id) => settings().enabled && bookLive(bookOf(id)),
-            addBook: () => addBook(),
+            addBook: (folder = '') => addBook({ folder }),
             setText: (id, text, chatId) => setNote(id, text, chatId, 'win'),
             setOn: setNoteOn,
             adopt: adoptNote,
@@ -2215,7 +2703,7 @@ jQuery(async () => {
         });
 
         const { eventSource, eventTypes } = ctx();
-        eventSource.on(eventTypes.CHAT_CHANGED, () => { pendingOnce = null; genQuiet = false; applyInjection(); refresh(); renderNoteWin(); checkForNewVersion(); });
+        eventSource.on(eventTypes.CHAT_CHANGED, () => { pendingOnce = null; genQuiet = false; ui.noteFolder = 'all'; applyInjection(); refresh(); renderNoteWin(); checkForNewVersion(); });
         if (eventTypes.GENERATION_STARTED) eventSource.on(eventTypes.GENERATION_STARTED, (type) => { genQuiet = (type === 'quiet'); ensureLastPromptListener(); });
         eventSource.on(eventTypes.GENERATION_AFTER_COMMANDS, onAfterCommands);
         if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {

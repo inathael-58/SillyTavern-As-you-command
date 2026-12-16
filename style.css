@@ -902,4 +902,66 @@ body.reduced-motion #ayc-notes > * { animation: none !important; }
 #ayc-overlay .ayc-bookhead .ayc-icon.ayc-on { color: var(--ayc-accent); background: var(--ayc-accent-soft); }
 #ayc-overlay textarea.ayc-note.ayc-note-sm { min-height: 132px; margin-top: 6px; }
 #ayc-overlay .ayc-btn.ayc-wide { width: 100%; justify-content: center; }
-#ayc-overlay .ayc-nw-lock + .ayc-books { margin-top: 10px; }
+#ayc-overlay .ayc-nw-lock + .ayc-books,
+#ayc-overlay .ayc-nw-lock + .ayc-folders { margin-top: 10px; }
+
+/* ── โฟลเดอร์สมุดจด + ย่อสมุดทีละเล่ม (1.10) ── */
+#ayc-overlay .ayc-hrow { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 8px 2px 7px; }
+#ayc-overlay .ayc-hrow > .ayc-h { margin: 0; flex: 1; min-width: 0; }
+#ayc-overlay .ayc-foldall { padding: 2px 4px; font-size: 12.5px; white-space: nowrap; flex: none; }
+#ayc-overlay .ayc-fchip.ayc-chip-live:not(.ayc-on) > i { color: var(--ayc-accent); }
+
+#ayc-overlay .ayc-folders { display: flex; flex-direction: column; gap: 10px; }
+#ayc-overlay .ayc-folder {
+    border: 1px solid var(--ayc-soft);
+    border-radius: var(--ayc-radius);
+    background: color-mix(in srgb, var(--ayc-surface) 55%, transparent);
+    overflow: hidden;
+}
+#ayc-overlay .ayc-folder.ayc-folder-live { border-color: color-mix(in srgb, var(--ayc-accent) 40%, var(--ayc-soft)); }
+#ayc-overlay .ayc-folder-head {
+    display: flex; align-items: center; gap: 2px;
+    min-height: 44px; padding: 3px 4px 3px 6px;
+    background: var(--ayc-surface);
+    border-bottom: 1px solid var(--ayc-soft);
+}
+#ayc-overlay .ayc-folder-collapsed .ayc-folder-head { border-bottom: 0; }
+#ayc-overlay .ayc-folder-toggle {
+    flex: 1; min-width: 0; min-height: 36px; padding: 4px 6px;
+    display: flex; align-items: center; gap: 8px;
+    border: 0; border-radius: var(--ayc-r-ctl); background: none; text-align: left;
+}
+@media (hover: hover) { #ayc-overlay .ayc-folder-toggle:hover:not(:disabled) { background: var(--ayc-surface2); } }
+#ayc-overlay .ayc-folder-toggle:disabled { cursor: default; }
+#ayc-overlay .ayc-folder-chev { width: 12px; flex: none; font-size: 11px; color: var(--ayc-dim); text-align: center; }
+#ayc-overlay .ayc-folder-ic { flex: none; font-size: 14px; color: var(--ayc-dim); }
+#ayc-overlay .ayc-folder-live .ayc-folder-ic { color: var(--ayc-accent); }
+#ayc-overlay .ayc-folder-name { font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#ayc-overlay .ayc-folder-cnt { flex: none; margin-left: auto; padding-left: 6px; font-size: 11.5px; color: var(--ayc-dim); white-space: nowrap; }
+#ayc-overlay .ayc-folder-head > .ayc-icon { width: 34px; height: 34px; font-size: 14px; color: var(--ayc-dim); }
+#ayc-overlay .ayc-folder-body { padding: 8px; }
+#ayc-overlay .ayc-folder-empty { padding: 8px 6px; font-size: 12.5px; color: var(--ayc-dim); line-height: 1.45; }
+
+#ayc-overlay .ayc-bookfold { width: 30px; height: 34px; font-size: 12px; color: var(--ayc-dim); }
+#ayc-overlay .ayc-note-collapsed { padding: 6px 10px 8px; }
+#ayc-overlay .ayc-note-peek {
+    display: flex; flex-direction: column; gap: 2px; width: 100%;
+    margin-top: 4px; padding: 6px 8px;
+    border: 0; border-radius: var(--ayc-r-ctl);
+    background: var(--ayc-surface2); text-align: left;
+}
+@media (hover: hover) { #ayc-overlay .ayc-note-peek:hover { background: color-mix(in srgb, var(--ayc-accent) 10%, var(--ayc-surface2)); } }
+#ayc-overlay .ayc-note-peekline { font-size: 13px; color: var(--ayc-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+#ayc-overlay .ayc-note-peekline.ayc-note-peek-empty { color: var(--ayc-dim); font-style: italic; }
+#ayc-overlay .ayc-note-peek .ayc-notemeta { margin: 0; font-size: 11.5px; }
+
+#ayc-notes > * .ayc-nw-folderhead {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px 2px; margin-top: 4px;
+    font-size: 11.5px; font-weight: 700; color: var(--ayc-dim);
+}
+#ayc-notes > * .ayc-nw-folderhead:first-of-type { margin-top: 0; }
+#ayc-notes > * .ayc-nw-folderhead > i { font-size: 11px; color: var(--ayc-accent); flex: none; }
+#ayc-notes > * .ayc-nw-folderhead > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#ayc-notes > * .ayc-nw-folderhead > small { margin-left: auto; font-weight: 500; opacity: 0.8; flex: none; }
+
