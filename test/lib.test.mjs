@@ -10,6 +10,10 @@ import {
     buildTailMessages,
     findTailInsertIndex,
     injectIntoChat,
+    ensureTailMessages,
+    makePromptAnchor,
+    matchesPromptAnchor,
+    summarizeTailMessages,
     NO_FOLDER,
     normalizeFolderName,
     findFolderByName,
@@ -430,6 +434,72 @@ test('countBotItems, cleanBotsExport, and planBotsImport handle per-bot backups 
         { botKey: 'c:Remy.png', items: [{ id: 'n1', title: 'ไม่ใจอ่อน', text: 'Stay guarded.', enabled: true }] },
         { botKey: 'g:grp-1', items: [{ id: 'n2', title: 'โทนเรื่อง', text: 'Keep banter sharp.', enabled: true }] },
     ]);
+});
+
+test('ensureTailMessages is idempotent, moves back to tail after later injections, and re-injects if stripped', () => {
+    const boss = [{ role: 'user', content: '[SCENE LOCK]\nNo interruptions.' }];
+    const chat = [
+        { role: 'system', content: 'Main' },
+        { role: 'user', content: 'Hello' },
+        { role: 'system', content: '<final_gate>' },
+        { role: 'assistant', content: '<think>\n' },
+    ];
+
+    // Stage 1: initial injection before trailing assistant prefill
+    const r1 = ensureTailMessages(chat, boss);
+    assert.equal(r1.status, 'injected');
+    assert.equal(r1.index, 3);
+    assert.deepEqual(chat.map(m => m.content), ['Main', 'Hello', '<final_gate>', '[SCENE LOCK]\nNo interruptions.', '<think>\n']);
+
+    // Stage 2: already at tail → no duplicate
+    const r2 = ensureTailMessages(chat, boss);
+    assert.equal(r2.status, 'already_at_tail');
+    assert.equal(chat.length, 5);
+
+    // Another extension appends <omega_finish> after Last Boss (before prefill)
+    chat.splice(4, 0, { role: 'system', content: '<omega_finish>' });
+    const r3 = ensureTailMessages(chat, boss);
+    assert.equal(r3.status, 'moved_to_tail');
+    assert.deepEqual(chat.map(m => m.content), ['Main', 'Hello', '<final_gate>', '<omega_finish>', '[SCENE LOCK]\nNo interruptions.', '<think>\n']);
+
+    // Another extension strips Last Boss completely → re-injected
+    chat.splice(4, 1);
+    const r4 = ensureTailMessages(chat, boss);
+    assert.equal(r4.status, 'injected');
+    assert.deepEqual(chat.map(m => m.content), ['Main', 'Hello', '<final_gate>', '<omega_finish>', '[SCENE LOCK]\nNo interruptions.', '<think>\n']);
+});
+
+test('makePromptAnchor and matchesPromptAnchor accept copies of the same chat prompt and reject unrelated generateRaw calls', () => {
+    const chat = [
+        { role: 'system', content: 'You are the Narrator — main system prompt...' },
+        { role: 'user', content: 'Hi Silver!' },
+        { role: 'system', content: '<final_gate>' },
+    ];
+    const anchor = makePromptAnchor(chat);
+    assert.equal(matchesPromptAnchor(chat, anchor), true);
+    const cloned = chat.map(m => ({ ...m }));
+    assert.equal(matchesPromptAnchor(cloned, anchor), true);
+    const rawJob = [
+        { role: 'system', content: 'You are a background story architect.' },
+        { role: 'user', content: 'Analyze recent messages and return JSON.' },
+    ];
+    assert.equal(matchesPromptAnchor(rawJob, anchor), false);
+});
+
+test('summarizeTailMessages returns compact snippets of the last N messages', () => {
+    const chat = [
+        { role: 'system', content: 'First' },
+        { role: 'user', content: 'Line 1\nLine 2' },
+        { role: 'system', content: 'A'.repeat(120) },
+    ];
+    const sum = summarizeTailMessages(chat, 2);
+    assert.equal(sum.length, 2);
+    assert.equal(sum[0].index, 1);
+    assert.equal(sum[0].role, 'user');
+    assert.equal(sum[0].snippet, 'Line 1 Line 2');
+    assert.equal(sum[1].index, 2);
+    assert.equal(sum[1].chars, 120);
+    assert.ok(sum[1].snippet.endsWith('…'));
 });
 
 

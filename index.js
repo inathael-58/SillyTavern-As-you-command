@@ -14,6 +14,7 @@ import { initNoteWin, renderNoteWin, openNoteWin, closeNoteWin, toggleNoteWin, i
 import { initLauncher, refreshLooks, renderLauncher, updateLauncherBadge, resetLauncherPos, resetLook, lookEditorHtml, mountLookEditor, LAUNCH_POS_DEFAULT } from './launcher.js';
 import {
     POS, ROLE, roleName, normBossRole, buildRegularPrompt, buildTailMessages, injectIntoChat,
+    ensureTailMessages, makePromptAnchor, matchesPromptAnchor, summarizeTailMessages,
     NO_FOLDER, MAX_BOOKS, MAX_FOLDERS, FOLDER_NAME_MAX,
     normalizeFolderName, findFolderByName, resolveBookFolderId, groupBooksByFolder,
     bookSiblingPosition, moveBookInFolder, moveFolder, deleteFolderFromState,
@@ -23,7 +24,7 @@ import {
 
 const MODULE = 'as_you_command';
 const LOG = '[As you command]';
-const VERSION = '1.11.0'; // ให้ตรงกับ manifest.json เสมอ
+const VERSION = '1.12.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
 const FILES = ['index.js', 'lib.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
@@ -311,38 +312,109 @@ function applyInjection(forceEmpty = false) {
 
 let pendingOnce = null; // { chatId, refs: [{scope,id}] }
 let genQuiet = false;
+let tailPending = null; // { ts, msgs, anchor, dryRun }
+let lastTailTrace = null; // { ts, skipped, activeBoss, stages: [], tail: [] }
 
-/** Keep our CHAT_COMPLETION_PROMPT_READY handler after other extensions (e.g. Omega Console). */
-function ensureLastPromptListener() {
-    try {
-        const { eventSource, eventTypes } = ctx();
-        if (eventTypes?.CHAT_COMPLETION_PROMPT_READY && typeof eventSource?.makeLast === 'function') {
-            eventSource.makeLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
-        }
-    } catch { /* ignore */ }
-}
-
-function onPromptReady(data) {
-    const s = settings();
-    if (!s.enabled) return;
-    if (genQuiet && s.skipQuiet) return;
-    if (!Array.isArray(data?.chat)) return;
+function currentTailMessages(s) {
     const c = ctx();
     const sub = (t) => (typeof c.substituteParams === 'function' ? c.substituteParams(t) : t);
-    const msgs = buildTailMessages(activeItems(), {
+    return buildTailMessages(activeItems(), {
         position: s.position,
         defaultRole: s.role,
         template: s.template,
         defaultTemplate: DEFAULT_TEMPLATE,
         substitute: sub,
     });
-    if (msgs.length) injectIntoChat(data.chat, msgs);
+}
+
+function recordTraceStage(stage, res, arr, extra = {}) {
+    if (!lastTailTrace) {
+        lastTailTrace = { ts: Date.now(), skipped: '', activeBoss: 0, stages: [], tail: [] };
+    }
+    lastTailTrace.ts = Date.now();
+    lastTailTrace.stages.push({ stage, ...res, ...extra });
+    if (Array.isArray(arr) && arr.length) lastTailTrace.tail = summarizeTailMessages(arr, 3);
+}
+
+/** Keep our post-PHI handlers after other extensions (e.g. Omega Console) across all 3 Chat Completion stages. */
+function ensureLastPromptListeners() {
+    try {
+        const { eventSource, eventTypes } = ctx();
+        if (typeof eventSource?.makeLast !== 'function') return;
+        if (eventTypes?.CHAT_COMPLETION_PROMPT_READY) eventSource.makeLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
+        if (eventTypes?.GENERATE_AFTER_DATA) eventSource.makeLast(eventTypes.GENERATE_AFTER_DATA, onAfterData);
+        if (eventTypes?.CHAT_COMPLETION_SETTINGS_READY) eventSource.makeLast(eventTypes.CHAT_COMPLETION_SETTINGS_READY, onSettingsReady);
+    } catch { /* ignore */ }
+}
+
+function onPromptReady(data) {
+    try {
+        const s = settings();
+        const activeBoss = activeItems().filter(x => x.it.lastBoss).length;
+        lastTailTrace = { ts: Date.now(), skipped: '', activeBoss, stages: [], tail: [] };
+        tailPending = null;
+        if (!s.enabled) { lastTailTrace.skipped = 'disabled'; return; }
+        if (genQuiet && s.skipQuiet) { lastTailTrace.skipped = 'quiet'; return; }
+        if (!Array.isArray(data?.chat)) { lastTailTrace.skipped = 'no_chat_array'; return; }
+        const msgs = currentTailMessages(s);
+        if (!msgs.length) {
+            recordTraceStage('PROMPT_READY', { status: 'empty', index: -1, count: 0, total: data.chat.length }, data.chat);
+            return;
+        }
+        const res = ensureTailMessages(data.chat, msgs);
+        tailPending = { ts: Date.now(), msgs, anchor: makePromptAnchor(data.chat), dryRun: !!data?.dryRun };
+        recordTraceStage('PROMPT_READY', res, data.chat, { dryRun: !!data?.dryRun });
+    } catch (err) {
+        console.warn(LOG, 'onPromptReady failed', err);
+        diag(`onPromptReady error: ${err?.message || err}`);
+    }
+}
+
+function onAfterData(data, dryRun) {
+    try {
+        if (!Array.isArray(data?.prompt)) return;
+        const s = settings();
+        if (!s.enabled) return;
+        if (genQuiet && s.skipQuiet) return;
+        let msgs = tailPending?.msgs;
+        if (!msgs) {
+            // Fallback in case CHAT_COMPLETION_PROMPT_READY was bypassed or unavailable.
+            msgs = currentTailMessages(s);
+            if (!msgs.length) return;
+            const activeBoss = activeItems().filter(x => x.it.lastBoss).length;
+            if (!lastTailTrace) lastTailTrace = { ts: Date.now(), skipped: '', activeBoss, stages: [], tail: [] };
+        }
+        const res = ensureTailMessages(data.prompt, msgs);
+        tailPending = { ts: Date.now(), msgs, anchor: makePromptAnchor(data.prompt), dryRun: !!dryRun };
+        recordTraceStage('AFTER_DATA', res, data.prompt, { dryRun: !!dryRun });
+    } catch (err) {
+        console.warn(LOG, 'onAfterData failed', err);
+        diag(`onAfterData error: ${err?.message || err}`);
+    }
+}
+
+function onSettingsReady(data) {
+    try {
+        if (!tailPending || tailPending.dryRun) return;
+        if (Date.now() - tailPending.ts > 120000) { tailPending = null; return; }
+        if (!Array.isArray(data?.messages)) return;
+        // Guard against unrelated background `generateRaw()` calls (Ouroboros, Slop Guard, Memory Hub, etc.).
+        if (!matchesPromptAnchor(data.messages, tailPending.anchor)) return;
+        const msgs = tailPending.msgs;
+        tailPending = null;
+        if (!msgs?.length) return;
+        const res = ensureTailMessages(data.messages, msgs);
+        recordTraceStage('SETTINGS_READY', res, data.messages);
+    } catch (err) {
+        console.warn(LOG, 'onSettingsReady failed', err);
+        diag(`onSettingsReady error: ${err?.message || err}`);
+    }
 }
 
 function onAfterCommands(type, _opts, dryRun) {
     const s = settings();
     genQuiet = (type === 'quiet');
-    ensureLastPromptListener();
+    ensureLastPromptListeners();
     if (type === 'quiet' && s.skipQuiet) {
         applyInjection(true);
         return;
@@ -2127,9 +2199,11 @@ async function openPreviewSheet() {
     const blocks = sections.map(sec => `
 <div class="ayc-preview-head">${icon(sec.ic, sec.cls || '')}<span>${esc(sec.label)}</span></div>
 <pre class="ayc-preview">${esc(sec.text)}</pre>`).join('');
+    const traceHtml = renderTailTraceHtml();
     const body = `
 <div class="ayc-meta"><span>${icon('fa-location-crosshairs')}${esc(whereText(s))}${noteActive() && s.enabled ? ` · สมุดจด${liveBooks().length > 1 ? ` ${liveBooks().length} เล่ม` : ''} ความลึก ${Number(s.noteDepth)}` : ''}</span>${tokens ? `<span>${icon('fa-coins')}${esc(tokens)}</span>` : ''}</div>
-${sections.length ? blocks : emptyState('fa-moon', s.enabled ? 'ยังไม่มีคำสั่งที่เปิดอยู่' : 'ส่วนขยายปิดอยู่', 'ตอนนี้ไม่มีอะไรถูกแทรกเข้า prompt')}`;
+${sections.length ? blocks : emptyState('fa-moon', s.enabled ? 'ยังไม่มีคำสั่งที่เปิดอยู่' : 'ส่วนขยายปิดอยู่', 'ตอนนี้ไม่มีอะไรถูกแทรกเข้า prompt')}
+${traceHtml}`;
     const foot = `${shown ? `<button class="ayc-btn" data-act="copy-preview">${icon('fa-copy')} คัดลอก</button>` : ''}
 <button class="ayc-btn ayc-primary" data-x>เรียบร้อย</button>`;
     const { $l } = formSheet('สิ่งที่โมเดลจะเห็น', 'fa-eye', body, foot);
@@ -2137,6 +2211,40 @@ ${sections.length ? blocks : emptyState('fa-moon', s.enabled ? 'ยังไม�
         try { await navigator.clipboard.writeText(shown); toastr.success('คัดลอกแล้ว', '', { timeOut: 1200 }); }
         catch { toastr.error('คัดลอกไม่ได้'); }
     });
+}
+
+function renderTailTraceHtml() {
+    const tr = lastTailTrace;
+    if (!tr) return '';
+    const STATUS_TH = {
+        injected: 'แทรกแล้ว',
+        already_at_tail: 'อยู่ท้ายสุดแล้ว',
+        moved_to_tail: 'ย้ายกลับท้ายสุด (โดนแทรกทับ)',
+        empty: 'ไม่มี Last Boss เปิดอยู่',
+        noop: 'ข้าม',
+    };
+    const SKIP_TH = {
+        disabled: 'ส่วนขยายปิดอยู่',
+        quiet: 'ข้ามรอบ quiet',
+        no_chat_array: 'ไม่พบอาเรย์ข้อความ',
+    };
+    const tm = new Date(tr.ts).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const stageLines = tr.skipped
+        ? `<div class="ayc-trace-row"><span class="ayc-trace-k">สถานะ</span><span>${esc(SKIP_TH[tr.skipped] || tr.skipped)}</span></div>`
+        : tr.stages.map(st => {
+            const pos = st.index >= 0 ? `ตำแหน่ง #${st.index}/${st.total}` : `${st.total} ข้อความ`;
+            const label = STATUS_TH[st.status] || st.status;
+            return `<div class="ayc-trace-row"><span class="ayc-trace-k">${esc(st.stage)}</span><span>${esc(label)} · ${esc(pos)}${st.dryRun ? ' · dryRun' : ''}</span></div>`;
+        }).join('');
+    const tailLines = (tr.tail || []).map(m =>
+        `<div class="ayc-trace-msg"><span class="ayc-trace-role">#${m.index} · ${esc(m.role)}</span><span class="ayc-trace-snip">${esc(m.snippet || '(ว่าง)')}</span></div>`
+    ).join('');
+    return `
+<div class="ayc-preview-head">${icon('fa-satellite-dish', 'ayc-ic-boss')}<span>รอบส่งล่าสุด (${esc(tm)} · Last Boss เปิด ${tr.activeBoss} ข้อ)</span></div>
+<div class="ayc-trace">
+  ${stageLines}
+  ${tailLines ? `<div class="ayc-trace-sub">3 ข้อความท้ายสุดก่อนส่ง API</div>${tailLines}` : ''}
+</div>`;
 }
 
 // ───────────────────────── export / import ─────────────────────────
@@ -2795,21 +2903,25 @@ jQuery(async () => {
         });
 
         const { eventSource, eventTypes } = ctx();
-        eventSource.on(eventTypes.CHAT_CHANGED, () => { pendingOnce = null; genQuiet = false; ui.noteFolder = 'all'; applyInjection(); refresh(); renderNoteWin(); checkForNewVersion(); });
-        if (eventTypes.GENERATION_STARTED) eventSource.on(eventTypes.GENERATION_STARTED, (type) => { genQuiet = (type === 'quiet'); ensureLastPromptListener(); });
+        const bindLast = (ev, fn) => {
+            if (!ev) return;
+            if (typeof eventSource.makeLast === 'function') eventSource.makeLast(ev, fn);
+            else eventSource.on(ev, fn);
+        };
+        eventSource.on(eventTypes.CHAT_CHANGED, () => { pendingOnce = null; genQuiet = false; tailPending = null; ui.noteFolder = 'all'; applyInjection(); refresh(); renderNoteWin(); checkForNewVersion(); });
+        if (eventTypes.GENERATION_STARTED) eventSource.on(eventTypes.GENERATION_STARTED, (type) => { genQuiet = (type === 'quiet'); ensureLastPromptListeners(); });
         eventSource.on(eventTypes.GENERATION_AFTER_COMMANDS, onAfterCommands);
-        if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
-            if (typeof eventSource.makeLast === 'function') eventSource.makeLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
-            else eventSource.on(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
-        }
+        bindLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
+        bindLast(eventTypes.GENERATE_AFTER_DATA, onAfterData);
+        bindLast(eventTypes.CHAT_COMPLETION_SETTINGS_READY, onSettingsReady);
         eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
-        eventSource.on(eventTypes.GENERATION_STOPPED, () => { pendingOnce = null; genQuiet = false; });
-        eventSource.on(eventTypes.GENERATION_ENDED, () => { genQuiet = false; applyInjection(); });
+        eventSource.on(eventTypes.GENERATION_STOPPED, () => { pendingOnce = null; genQuiet = false; tailPending = null; });
+        eventSource.on(eventTypes.GENERATION_ENDED, () => { genQuiet = false; tailPending = null; applyInjection(); });
 
         applyInjection();
         updateWandBadge();
         setTimeout(() => checkForNewVersion(true), 3000);
-        globalThis.AsYouCommand = { open: openOverlay, customize: openCustomize, version: VERSION, remote: () => remoteVersion, isStale, reload: reloadWithFreshFiles };
+        globalThis.AsYouCommand = { open: openOverlay, customize: openCustomize, version: VERSION, remote: () => remoteVersion, isStale, reload: reloadWithFreshFiles, lastTrace: () => lastTailTrace };
         console.log(LOG, `v${VERSION} ready`);
     } catch (err) {
         console.error(LOG, 'failed to load', err);

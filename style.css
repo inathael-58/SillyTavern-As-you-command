@@ -510,6 +510,29 @@ html.ayc-noscroll, html.ayc-noscroll body { overflow: hidden; }
     font-family: var(--monoFontFamily, ui-monospace, monospace); font-size: 13px; line-height: 1.55;
     white-space: pre-wrap; word-break: break-word; color: var(--ayc-fg);
 }
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace {
+    display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+    border-radius: var(--ayc-radius); border: 1px solid var(--ayc-soft); background: var(--ayc-surface);
+    font-size: 12.5px; color: var(--ayc-fg); min-width: 0; overflow-wrap: anywhere;
+}
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace-row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace-k {
+    font-family: var(--monoFontFamily, ui-monospace, monospace); font-size: 11px; font-weight: 700;
+    color: var(--ayc-accent); padding: 1px 6px; border-radius: var(--ayc-r-ctl);
+    border: 1px solid var(--ayc-soft); background: var(--ayc-bg); flex: none;
+}
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace-sub {
+    margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--ayc-soft);
+    font-size: 11.5px; font-weight: 700; color: var(--ayc-dim);
+}
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace-msg { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace-role {
+    font-family: var(--monoFontFamily, ui-monospace, monospace); font-size: 11px; font-weight: 700; color: var(--ayc-dim);
+}
+:is(#ayc-overlay, #ayc-notes > *) .ayc-trace-snip {
+    font-family: var(--monoFontFamily, ui-monospace, monospace); font-size: 11.5px; color: var(--ayc-fg);
+    overflow-wrap: anywhere;
+}
 
 @media (prefers-reduced-motion: reduce) {
     :is(#ayc-overlay, #ayc-notes > *), :is(#ayc-overlay, #ayc-notes > *) .ayc-view.ayc-enter, :is(#ayc-overlay, #ayc-notes > *) .ayc-sheet, :is(#ayc-overlay, #ayc-notes > *) .ayc-scrim, :is(#ayc-overlay, #ayc-notes > *) .ayc-dialog { animation: none; }

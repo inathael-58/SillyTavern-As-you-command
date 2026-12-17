@@ -125,6 +125,137 @@ export function injectIntoChat(chat, messages) {
     return idx;
 }
 
+function messageText(m) {
+    if (typeof m?.content === 'string') return m.content;
+    if (Array.isArray(m?.content)) {
+        return m.content.map(p => (typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '')).join('\n');
+    }
+    return '';
+}
+
+function matchesTailBlock(chat, startIdx, messages) {
+    if (startIdx < 0 || startIdx + messages.length > chat.length) return false;
+    for (let i = 0; i < messages.length; i++) {
+        const cur = chat[startIdx + i];
+        const want = messages[i];
+        if (!cur || cur.role !== want.role || messageText(cur) !== want.content) return false;
+    }
+    return true;
+}
+
+/**
+ * Idempotently ensure `messages` sit at the true post-PHI tail of `chat`
+ * (strictly before any trailing `assistant` prefill messages).
+ *
+ * Safe to call across multiple Chat Completion hooks (`CHAT_COMPLETION_PROMPT_READY`,
+ * `GENERATE_AFTER_DATA`, `CHAT_COMPLETION_SETTINGS_READY`):
+ * - If already at the exact tail → no-op (`already_at_tail`).
+ * - If pushed upward because another extension appended messages after us → removes
+ *   the earlier copy and re-inserts at the tail (`moved_to_tail`).
+ * - If missing (not yet injected, or stripped/replaced by another extension) → inserts
+ *   at the tail (`injected`).
+ */
+export function ensureTailMessages(chat, messages) {
+    if (!Array.isArray(chat) || !Array.isArray(messages) || !messages.length) {
+        return { status: 'noop', index: -1, count: 0, total: Array.isArray(chat) ? chat.length : 0 };
+    }
+    const tailIdx = findTailInsertIndex(chat);
+    if (tailIdx >= messages.length && matchesTailBlock(chat, tailIdx - messages.length, messages)) {
+        return { status: 'already_at_tail', index: tailIdx - messages.length, count: messages.length, total: chat.length };
+    }
+
+    // Remove at most one earlier copy per message (scanning from the end) so we never duplicate
+    // when another extension inserts/appends after our earlier hook.
+    const toRemove = new Set();
+    for (let j = messages.length - 1; j >= 0; j--) {
+        const want = messages[j];
+        for (let i = chat.length - 1; i >= 0; i--) {
+            if (toRemove.has(i)) continue;
+            const cur = chat[i];
+            if (cur && cur.role === want.role && messageText(cur) === want.content) {
+                toRemove.add(i);
+                break;
+            }
+        }
+    }
+    const foundEarlier = toRemove.size > 0;
+    if (foundEarlier) {
+        for (const i of [...toRemove].sort((a, b) => b - a)) chat.splice(i, 1);
+    }
+
+    const insertIdx = findTailInsertIndex(chat);
+    chat.splice(insertIdx, 0, ...messages.map(m => ({ role: m.role, content: m.content })));
+    return {
+        status: foundEarlier ? 'moved_to_tail' : 'injected',
+        index: insertIdx,
+        count: messages.length,
+        total: chat.length,
+    };
+}
+
+/**
+ * Capture a lightweight anchor from a chat prompt array so later hooks
+ * (like CHAT_COMPLETION_SETTINGS_READY) can verify they are looking at the
+ * same chat generation and never touch unrelated `generateRaw()` background calls.
+ */
+export function makePromptAnchor(messages) {
+    if (!Array.isArray(messages) || !messages.length) return null;
+    const first = messages[0];
+    let lastUser = '';
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user') {
+            const t = messageText(messages[i]).trim();
+            if (t) { lastUser = t.slice(0, 120); break; }
+        }
+    }
+    return {
+        ref: messages,
+        firstRole: String(first?.role ?? ''),
+        firstHead: messageText(first).trim().slice(0, 120),
+        lastUser,
+        minLen: Math.max(1, Math.min(messages.length, 3)),
+    };
+}
+
+/** Check whether `messages` belongs to the generation identified by `anchor`. */
+export function matchesPromptAnchor(messages, anchor) {
+    if (!anchor || !Array.isArray(messages) || !messages.length) return false;
+    if (messages === anchor.ref) return true;
+    if (messages.length < anchor.minLen) return false;
+    const first = messages[0];
+    if (anchor.firstHead && first?.role === anchor.firstRole && messageText(first).trim().slice(0, 120) === anchor.firstHead) {
+        return true;
+    }
+    if (anchor.lastUser) {
+        for (let i = messages.length - 1; i >= Math.max(0, messages.length - 8); i--) {
+            if (messages[i]?.role === 'user' && messageText(messages[i]).trim().slice(0, 120) === anchor.lastUser) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/** Compact summary of the last `limit` messages in a Chat Completion array for on-screen diagnostics. */
+export function summarizeTailMessages(chat, limit = 3) {
+    if (!Array.isArray(chat) || !chat.length) return [];
+    const n = Math.max(1, Number(limit) || 3);
+    const start = Math.max(0, chat.length - n);
+    const out = [];
+    for (let i = start; i < chat.length; i++) {
+        const m = chat[i];
+        const raw = messageText(m).trim();
+        const flat = raw.replace(/\s+/g, ' ');
+        out.push({
+            index: i,
+            role: String(m?.role ?? '?'),
+            chars: raw.length,
+            snippet: flat.length > 96 ? `${flat.slice(0, 96)}…` : flat,
+        });
+    }
+    return out;
+}
+
 // ───────────────────────── notebook folders ─────────────────────────
 
 export const NO_FOLDER = '__none__';
