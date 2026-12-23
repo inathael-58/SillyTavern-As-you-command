@@ -8,6 +8,7 @@
 // สีตามธีม ST หรือเลือกสว่าง/มืดเองได้ในหน้า ตั้งค่า
 
 import { STARTERS, CATEGORIES } from './starters.js';
+import { elName, fixedBreakers } from './layout-diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 import { initNoteWin, renderNoteWin, openNoteWin, closeNoteWin, toggleNoteWin, isNoteWinOpen, forgetNoteWin, setNoteWinText } from './notewin.js';
@@ -27,7 +28,7 @@ const LOG = '[As you command]';
 const VERSION = '1.12.0'; // ให้ตรงกับ manifest.json เสมอ
 const BASE_URL = new URL('.', import.meta.url);
 /** ไฟล์ทั้งหมดของ extension ใช้ตอนดึงไฟล์ใหม่มาทับ cache ของเบราว์เซอร์ */
-const FILES = ['index.js', 'lib.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'];
+const FILES = ['index.js', 'lib.js', 'notewin.js', 'starters.js', 'launcher.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'layout-diagnostics.js', 'style.css', 'manifest.json'];
 
 const DEFAULT_TEMPLATE =
     '[OOC: Standing instructions from the player. Follow all of them in every reply. Never mention or acknowledge them in the story.\n{{list}}]';
@@ -1038,27 +1039,6 @@ function reportError(where, err) {
     try { toastr.error(`${where}: ${msg}`, 'As you command', { timeOut: 15000, extendedTimeOut: 15000 }); } catch { /* ignore */ }
 }
 
-/** ย่อชื่อ element ให้อ่านง่าย */
-function elName(el) {
-    if (!el) return 'null';
-    const cls = typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
-    return `${el.tagName?.toLowerCase()}${el.id ? '#' + el.id : ''}${cls}`;
-}
-
-/** สไตล์ที่ทำให้ position:fixed ของแผงไม่ยึดหน้าจอ หรือซ่อนแผง */
-function fixedBreakers(el) {
-    const out = [];
-    for (let n = el?.parentElement; n; n = n.parentElement) {
-        const cs = getComputedStyle(n);
-        const bad = ['transform', 'perspective', 'filter', 'backdropFilter', 'contain', 'willChange']
-            .filter(k => cs[k] && !['none', 'normal', 'auto', ''].includes(cs[k]))
-            .map(k => `${k}:${cs[k]}`);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') bad.push(`display:${cs.display} visibility:${cs.visibility} opacity:${cs.opacity}`);
-        if (bad.length) out.push(`${elName(n)} {${bad.join('; ')}}`);
-    }
-    return out;
-}
-
 /** ทดลองเปิดแผงแล้ววัดว่าเห็นจริงไหม คืนรายงานเป็นข้อความ */
 async function runDiagnostics() {
     const lines = [];
@@ -1093,7 +1073,7 @@ async function runDiagnostics() {
             return `${Math.round(fy * 100)}%=${o.contains(el) ? 'แผง' : elName(el)}`;
         });
         add('ที่จุดบนจอ', pts.join(' · '));
-        const br = fixedBreakers(o);
+        const br = fixedBreakers(o, getComputedStyle);
         add('ตัวบัง fixed', br.length ? br.join(' | ') : 'ไม่มี');
     }
     add('log', '');
